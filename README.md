@@ -4,7 +4,7 @@ Compare two mobile builds with repeatable journeys, paired measurements, and evi
 
 doubletake installs two builds on the iOS Simulator or the Android Emulator, runs them in alternating pairs, and gives a verdict with an interval instead of a single number from one launch. It is a runner and a referee, not a profiler: it tells you whether head beat base, by how much, and how sure it is.
 
-Status: demonstrated on the iOS Simulator and the Android Emulator (the Compose sample; a production app's Android bench is still to come). Timing needs a machine nothing else uses while the bench runs (see [Running it](#running-it)). `doubletake bundle`, the exact size of a Metro bundle by package, needs no device at all.
+Status: demonstrated on the iOS Simulator and the Android Emulator (the Compose sample, and a production React Native app on both). Timing needs a machine nothing else uses while the bench runs (see [Running it](#running-it)). `doubletake bundle`, the exact size of a Metro bundle by package, needs no device at all.
 
 ```
 $ doubletake bench perf/app.bench.ts --base before.app --head after.app
@@ -32,6 +32,8 @@ doubletake was tried on a production React Native app (Expo, Hermes, a ~24 MB JS
 - An idle check on the logged-out first screen read 0.1–0.17 of a core with nothing happening: a full-screen animated WebP looping forever. Making it play once: `cpu.idle` −54.8% [−57.4% … −51.6%], decided at 8 pairs. A video copy of the same animation saved only 9–15%.
 
 The lesson is the one strobe states first: a number you cannot defend is not a result. A refused bench on a busy machine is an answer.
+
+Every result from that app, Android included, with intervals, causes and what shipped: [docs/production-app-findings.md](docs/production-app-findings.md).
 
 ## Install
 
