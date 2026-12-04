@@ -166,6 +166,7 @@ export function card(e: Experiment): string {
     `- ${deviceLine(e)}; doubletake ${pkg.version}.`,
     `- ${e.series.map((s) => `${s.case}: ${s.pairs} pairs (${s.stopped})`).join('; ')}. Pairs alternate ${base}, ${head} then ${head}, ${base}, after one discarded warm-up block per side; ${count(plan.runs, 'measured run')} per block${plan.runs > 1 ? ' (median)' : ''}, ${plan.warmup_runs ? `${count(plan.warmup_runs, 'discarded run')} first` : 'no discarded run'}; ${plan.install} installs.`,
     `- Change: mean of the paired log ratios (or differences), with a bootstrap interval (10,000 resamples, expanded percentile) at ${plan.pairs === 'auto' ? '98.42% at each planned look (8, 12, 18, 26, 40 pairs)' : '95%'} for the primary; a direction also needs the signed-rank test to agree.`,
+    ...artLine(plan),
     '- ★ is the primary, declared before the run. Declared secondaries get words only after it decided, at a Bonferroni level (95% across them); `·` is descriptive (95%).',
     ...(refused.length ? [`- Not measured: ${refused.join(', ')}.`] : []),
     ...(e.refused_cases ?? []).map((r) => `- ${r.case} refused (${r.validator}): ${r.message}.`),
@@ -175,6 +176,19 @@ export function card(e: Experiment): string {
     `<!-- doubletake:${e.id} end -->`,
   ];
   return lines.join('\n');
+}
+
+function artLine(plan: Experiment['plan']): string[] {
+  const c = plan.compile;
+  if (!c) return [];
+  const read = Object.entries(c.read)
+    .map(([role, states]) => `${role} read ${states.join(' then ')}`)
+    .join(', ');
+  const how =
+    c.mode === 'none'
+      ? 'ART state left as installed (not controlled)'
+      : `before each block, JIT profiles cleared and the app compiled \`${c.mode}\``;
+  return [`- ART: ${how}${read ? ` (${read})` : ''}.`];
 }
 
 function isHeadline(metric: string): boolean {

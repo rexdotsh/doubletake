@@ -12,6 +12,10 @@ export type Launched = {
   ttid?: number;
 };
 
+/** The ART state every block starts in (Android): an AOT compiler filter, or `none` to leave it alone. */
+export const COMPILE_MODES = ['speed-profile', 'verify', 'speed', 'none'] as const;
+export type CompileMode = (typeof COMPILE_MODES)[number];
+
 type Memory = { endMiB?: number; peakMiB?: number };
 
 /** A place on screen: fractions of it, `[0.5, 0.8]`, or `{ points: [x, y] }` (points on iOS, dp on Android). */
@@ -54,6 +58,11 @@ export interface Device {
   readonly os: string;
   /** Whether a host process (its `ps` command line) is the root of this device: its launchd_sim or qemu. */
   isHostProcess(command: string): boolean;
+  /**
+   * Puts the installed app in one ART state (Android) and returns the compiler filter it reads after, so both
+   * sides start each block alike: JIT profiles from earlier blocks are cleared first.
+   */
+  compile?(appId: string, mode: CompileMode): Promise<string>;
   /** Status bar, animations: whatever makes runs and videos comparable. */
   prepare(): Promise<void>;
   appId(artifact: string): Promise<string>;

@@ -61,6 +61,23 @@ export function parseMeminfo(out: string): { pss?: number; rss?: number } {
   return { pss: kb(/TOTAL PSS:\s*(\d+)/), rss: kb(/TOTAL RSS:\s*(\d+)/) };
 }
 
+/**
+ * The compiler filter of a package's primary code, from `pm art dump <pkg>` (API 34+) or `dumpsys package dexopt`:
+ * the `[status=…]` values in the package's section, joined when its files or ABIs differ.
+ */
+export function parseDexoptStatus(out: string, pkg: string): string | undefined {
+  const lines = out.split('\n');
+  const from = lines.findIndex((l) => l.trim() === `[${pkg}]`);
+  if (from < 0) return undefined;
+  const to = lines.findIndex((l, i) => i > from && /^\s*\[[\w.]+\]\s*$/.test(l));
+  const statuses = new Set(
+    lines
+      .slice(from + 1, to < 0 ? undefined : to)
+      .flatMap((l) => [...l.matchAll(/\[status=([\w-]+)\]/g)].map((m) => m[1] ?? '')),
+  );
+  return statuses.size ? [...statuses].toSorted().join('+') : undefined;
+}
+
 /** "0:01.23" (toybox ps TIME+) to ms. */
 function timePlus(text: string): number {
   const parts = text.trim().split(':').map(Number);
@@ -169,6 +186,16 @@ function device(
         pid,
         ttid: totalTime,
       };
+    },
+    async compile(pkg, mode) {
+      for (const cmd of mode === 'none' ? [] : [`--reset ${pkg}`, `-f -m ${mode} ${pkg}`]) {
+        const out = await shell(`cmd package compile ${cmd} 2>&1`);
+        if (!out.includes('Success')) throw new Error(`cmd package compile ${cmd}: ${out.trim()}`);
+      }
+      const dump = await shell(`pm art dump ${pkg} 2>/dev/null || dumpsys package dexopt`);
+      const status = parseDexoptStatus(dump, pkg);
+      if (!status) throw new Error(`no ART status for ${pkg} in pm art dump or dumpsys package dexopt`);
+      return status;
     },
     async cpuMs(pid) {
       const time = (await shell(`ps -o TIME+= -p ${pid}`)).trim().split('\n').at(-1) ?? '';
