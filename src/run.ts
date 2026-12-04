@@ -5,6 +5,7 @@ import { Refusal } from './device.ts';
 import { countersIn, marksIn, ofProcess } from './events.ts';
 import { type FlowState, launch, runSteps } from './flow.ts';
 import { PROBE_METRICS, type ProbeDetail, type ProbeSession, probeValues } from './probe.ts';
+import { THREAD_METRICS, threadCpu } from './threads.ts';
 import { phaseMetric, phaseRefusal, phasesOf } from './timeline.ts';
 import { sleep } from './sh.ts';
 import { type Region, type Transition, VIDEO_FPS, decodeFrames, transition, visualTimes } from './visual.ts';
@@ -68,8 +69,9 @@ const UI_FRAME_METRICS = [
 const VISUAL = ['launch.visual', 'visual.flashes', 'visual.freeze', 'visual.jumps'];
 const TRANSITION_METRICS = ['visual.flashes', 'visual.freeze', 'visual.jumps'];
 
-const declares = (c: Case, metrics: readonly string[]) =>
-  [c.primary, ...(c.metrics ?? [])].some((m) => metrics.includes(m));
+const declared = (c: Case, metrics: readonly string[]) =>
+  [c.primary, ...(c.metrics ?? [])].filter((m) => metrics.includes(m));
+const declares = (c: Case, metrics: readonly string[]) => declared(c, metrics).length > 0;
 
 /** A visual metric needs a recording of every run; so does a run asked to be filmed. */
 export function filmed(c: Case): boolean {
@@ -125,6 +127,11 @@ function addSdk(values: RunValues, refused: Record<string, string>, ctx: RunCont
       ['react.commits', 'react.render'],
       'NoProfiler: no React Profiler commits (a release build, or no onRender)',
     );
+}
+
+function addThreads(values: RunValues, refused: Record<string, string>, got: ReturnType<typeof threadCpu>): void {
+  Object.assign(values, got.values);
+  Object.assign(refused, got.refused);
 }
 
 async function addMemory(values: RunValues, ctx: RunContext, pid: number): Promise<void> {
@@ -267,6 +274,9 @@ async function launchRun(
   await sleep(ms(c.launch?.hold ?? (recording ? '3s' : '1s')));
   await ctx.profile?.stop(state);
   values['cpu.time'] = await device.cpuMs(launched.pid);
+  const threads = declared(c, THREAD_METRICS);
+  if (threads.length)
+    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(launched.pid)));
   const end = Date.now() + ctx.offset;
   await sleep(DRAIN_MS);
   await addMemory(values, ctx, launched.pid);
@@ -300,6 +310,8 @@ async function windowRun(
   await device.frames?.reset(appId);
   const framesFrom = (resetAt + Date.now()) / 2;
   const cpuBefore = await device.cpuMs(pid);
+  const threads = declared(c, THREAD_METRICS);
+  const threadsBefore = threads.length ? await device.threads(pid) : [];
   await ctx.profile?.start(state, false);
   const start = Date.now();
   state.since = start + ctx.offset;
@@ -308,6 +320,8 @@ async function windowRun(
   const end = Date.now();
   await ctx.profile?.stop(state);
   const cpu = (await device.cpuMs(pid)) - cpuBefore;
+  if (threads.length)
+    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(pid), threadsBefore));
   // Frame counters keep counting: read them at the window's end, before the padding, drain and memory.
   const readAt = Date.now();
   const frames = await device.frames?.read(appId);

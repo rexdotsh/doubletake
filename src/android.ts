@@ -4,6 +4,7 @@ import { type Device, type Point, type Recording, isPoint, logTap } from './devi
 import { parseSdkLine } from './events.ts';
 import { maestroCommands, maestroInline } from './maestro.ts';
 import { run, sleep, stop, stream } from './sh.ts';
+import { parseTaskStats } from './threads.ts';
 import { androidMark, logcatLine } from './timeline.ts';
 
 type Adb = (...args: string[]) => Promise<string>;
@@ -167,6 +168,15 @@ function device(serial: string, adb: Adb, shell: (cmd: string) => Promise<string
       const time = (await shell(`ps -o TIME+= -p ${pid}`)).trim().split('\n').at(-1) ?? '';
       if (!/^[\d:.]+$/.test(time)) throw new Error(`the app (pid ${pid}) is gone: it crashed or was terminated`);
       return timePlus(time);
+    },
+    async threads(pid) {
+      const [hz = '', ...stats] = (await shell(`getconf CLK_TCK; cat /proc/${pid}/task/*/stat 2>/dev/null`)).split(
+        '\n',
+      );
+      const threads = parseTaskStats(stats.join('\n'), pid, Number(hz));
+      if (!Number(hz) || !threads.some((t) => t.main))
+        throw new Error(`the app (pid ${pid}) is gone: it crashed or was terminated`);
+      return threads;
     },
     async memory(pid) {
       const meminfo = parseMeminfo(await shell(`dumpsys meminfo ${pid}`));

@@ -1,6 +1,7 @@
 import type { Platform } from './metrics.ts';
 import { sleep, stop, stream } from './sh.ts';
 import type { SdkEvent } from './events.ts';
+import type { ThreadCpu } from './threads.ts';
 
 export type Launched = {
   /** When the app process started, host clock (ms since the epoch). */
@@ -64,6 +65,8 @@ export interface Device {
   launch(appId: string): Promise<Launched>;
   /** The process's user + system CPU time so far: cheap, read right at a window's edges. */
   cpuMs(pid: number): Promise<number>;
+  /** Each thread's CPU time so far, as cheap as `cpuMs`: read at the window's edges for the per-thread metrics. */
+  threads(pid: number): Promise<ThreadCpu[]>;
   memory(pid: number, appId: string): Promise<Memory>;
   logs(appId: string): Promise<LogTap>;
   /** Device clock minus host clock, ms. */

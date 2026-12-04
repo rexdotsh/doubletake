@@ -50,6 +50,7 @@ export default {
 - With the SDK (`import { start, mark } from 'doubletake/sdk'`): `launch.ttfd` to a mark, `js.stall` for scrolls, `net.requests` (exact) for polling.
 - Per screen, renders and requests: a bench `probe` (`{ cdp: '<metro url>' }` on a dev client, or a `bridge` the app exposes) and `probe.renders`, `probe.commits`, `probe.requests`, `probe.duplicates`, `probe.bytes` in run or idle cases; `report` lists the re-rendering components, duplicate requests and a waterfall.
 - Android adds `launch.ttid` (`am start -W`) and `frames.janky` (`gfxinfo`).
+- Is it JS or native? Declare `cpu.js`, `cpu.ui`, `cpu.gc` (and `cpu.render` on Android) beside `cpu.time`: per-thread CPU read at the run's edges, timed-safe, no SDK.
 
 ## Where does startup time go?
 

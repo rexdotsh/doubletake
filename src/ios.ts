@@ -6,6 +6,7 @@ import { type Device, type Recording, logTap } from './device.ts';
 import { parseSdkLine } from './events.ts';
 import { psTime } from './host.ts';
 import { run, stop, stream, which } from './sh.ts';
+import { parseThreadList } from './threads.ts';
 import { iosMark, osLogTime } from './timeline.ts';
 import { dig, isRecord } from './util.ts';
 
@@ -57,6 +58,29 @@ print(sec * 1000 + usec / 1000)
 
 async function processStart(pid: number): Promise<number> {
   return Number((await run('/usr/bin/python3', ['-c', PROC_START, String(pid)])).stdout.trim());
+}
+
+// Per thread: PROC_PIDLISTTHREADIDS (28), then PROC_PIDTHREADID64INFO (15), whose times are in ns.
+const THREADS = `
+import ctypes, struct, sys
+lib = ctypes.CDLL('/usr/lib/libproc.dylib')
+pid = int(sys.argv[1])
+ids = (ctypes.c_uint64 * 4096)()
+n = lib.proc_pidinfo(pid, 28, ctypes.c_uint64(0), ids, ctypes.sizeof(ids))
+if n <= 0: sys.exit(1)
+buf = ctypes.create_string_buffer(112)
+for tid in ids[: n // 8]:
+    if lib.proc_pidinfo(pid, 15, ctypes.c_uint64(tid), buf, 112) != 112: continue
+    user, system = struct.unpack_from('<QQ', buf, 0)
+    name = buf.raw[48:112].split(b'\\0', 1)[0].decode('utf-8', 'replace').replace('\\t', ' ').replace('\\n', ' ')
+    print('%d\\t%.3f\\t%s' % (tid, (user + system) / 1e6, name))
+`;
+
+async function threads(pid: number) {
+  const out = await run('/usr/bin/python3', ['-c', THREADS, String(pid)], { check: false });
+  if (out.code !== 0)
+    throw new Error(`the app (pid ${pid}) is gone: it crashed or was terminated, or the simulator shut down`);
+  return parseThreadList(out.stdout);
 }
 
 /** Picks the simulator: by udid or name, else the only booted one. Boots it when asked by name or udid. */
@@ -146,6 +170,7 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
           })
         ).stdout,
       ),
+    threads,
     async memory(pid) {
       const dir = await mkdtemp(join(tmpdir(), 'doubletake-'));
       try {
