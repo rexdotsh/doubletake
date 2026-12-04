@@ -1,35 +1,35 @@
 # Findings on a production React Native app
 
-Everything doubletake found on one production app between 12 November and 4 December 2026: an Expo app on Hermes with a ~24 MB JS bundle, crypto wallet, payments and identity-verification SDKs, and a heavy home feed. The [README](../README.md#on-a-production-app) has the short version; this page lists every result, with its interval, its cause and whether the fix shipped.
+Findings from a production Expo app on Hermes with a ~24 MB JS bundle. The [README](../README.md#on-a-production-app) has the short version; this page records the measurements, their causes where known, and the status of each fix.
 
-**How to read the numbers.** Nearly every run used an Android 16 emulator or an iOS 27.2 simulator on a shared Mac mini. Each result compares base with head on the same device in alternating pairs. Treat the absolute milliseconds and MiB as lab numbers, not phone numbers. Intervals are 95%. "Merged" means the fix shipped in the app; "open" means it did not.
+**How to read the numbers.** Timed A/B runs used alternating base/head pairs on the same Android emulator or iOS simulator. Single-build checks, bundle measurements and observations from other tools are labeled separately. Treat the absolute milliseconds and MiB as lab numbers. Reported intervals are 95%. Fix status refers to whether the change was merged.
 
 ## Summary
 
-| #   | Finding                                                          | Platform    | Improvement                                                       | Fix                     |
-| --- | ---------------------------------------------------------------- | ----------- | ----------------------------------------------------------------- | ----------------------- |
-| S1  | Home's list waited 2.3 s for one API request after the splash    | Android emu | time to interactive Home 4.37 → 1.94 s, −61.8% [−64.7 … −59.2]    | merged                  |
-| S2  | Home waited for the auth SDK before opening                      | Android emu | with S1: 4.16 → 1.61 s, −73.1% [−76.2 … −70.7]                    | merged                  |
-| S3  | A stack of startup changes                                       | Android emu | `launch.ttid` 940 → 896 ms, −5.3% [−9.5 … −1.8]; end memory −7.4% | merged                  |
-| S4  | The same kind of stack, iOS cold start                           | iOS sim     | CPU same, −0.8% [−1.9 … +0.6]; peak memory −7.9% [−11.0 … −4.6]   | merged                  |
-| S5  | A web3 library bundled in two module formats                     | bundle      | −392 KiB (−1.6%), exact                                           | merged                  |
-| S6  | Second copies of that library and a schema library               | bundle      | −1,012 KiB (−4.1%), 1,109 fewer modules                           | merged                  |
-| S7  | Second copies of two crypto helper libraries                     | bundle      | −115 KiB (−0.5%); runtime no difference                           | merged                  |
-| S8  | 32 translations inside the JS bundle (38% of it)                 | bundle      | −39.3% JS; cold start same                                        | open                    |
-| I1  | Onboarding animated WebP looping forever                         | iOS sim     | `cpu.idle` 169 → 74 ms/s, −54.8% [−57.4 … −51.6]                  | merged                  |
-| J1  | A banner's animated-SVG WebView keeps rendering on Home          | Android emu | hidden: idle CPU about −155 ms/s (−31%)                           | cause of J2             |
-| J2  | …and under a full-screen modal that covers it                    | Android emu | 419 → 48 ms/s (−89%), 60 → 2.8 fps                                | merged                  |
-| J3  | A marquee animating while off-screen                             | Android emu | idle Home same, −0.7% [−1.8 … +0.8]                               | merged (no idle win)    |
-| J4  | Header avatar animating at 60 fps                                | Android emu | at 30 fps: −3.7% [−5.2 … −2.6]                                    | superseded              |
-| J5  | Marquee edges drawn with a mask view                             | Android emu | overlay fades: −1.0% [−2.7 … +0.1], unclear                       | dropped                 |
-| J6  | 14 screens drawing ~60 fps while untouched                       | Android emu | 25 of 30 screens near 0 fps five days later; Home still 60 fps    | partly, not attributed  |
-| M1  | An identity SDK's `largeHeap` flag raised launch peak memory 27% | Android emu | peak −15% [−21 … −10], 570 → 499 MiB                              | merged                  |
-| M2  | One screen keeps ~20 MiB per visit                               | Android emu | +1,045 MiB over 50 round trips (one run)                          | none                    |
-| M3  | Smaller growth on three other round trips                        | Android emu | +23 to +36 MiB over 50 trips (one run each)                       | none                    |
-| R1  | Profile fires 12 requests with an undefined id                   | Android emu | 14 requests, 11 duplicates in 10 s                                | none known              |
-| R2  | Duplicate requests on every foreground and on Home               | Android emu | ×2 per foreground, ×3 on Home                                     | none known              |
-| P1  | The banner WebView runs under the pack-opening animation         | Android emu | 43–54% of app CPU through the reveal                              | merged, not re-measured |
-| N1  | Tab and push transitions freeze or flash                         | Android emu | longest still 1.1–3.2 s; one 67 ms black flash                    | merged, not re-measured |
+| #   | Finding                                                          | Platform    | Improvement                                                             | Fix                             |
+| --- | ---------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------- | ------------------------------- |
+| S1  | Home's list waited 2.3 s for one API request after the splash    | Android emu | Home ready 4.37 → 1.94 s; list laid out −61.8% [−64.7 … −59.2]          | merged                          |
+| S2  | Home waited for the auth SDK before opening                      | Android emu | with S1: Home ready 4.16 → 1.61 s; list laid out −73.1% [−76.2 … −70.7] | merged                          |
+| S3  | A stack of startup changes                                       | Android emu | `launch.ttid` 940 → 896 ms, −5.3% [−9.5 … −1.8]; end memory −7.4%       | merged                          |
+| S4  | The same kind of stack, iOS cold start                           | iOS sim     | CPU same, −0.8% [−1.9 … +0.6]; peak memory −7.9% [−11.0 … −4.6]         | merged                          |
+| S5  | A web3 library bundled in two module formats                     | bundle      | −392 KiB (−1.6%), exact                                                 | merged                          |
+| S6  | Second copies of that library and a schema library               | bundle      | −1,012 KiB (−4.1%), 1,109 fewer modules                                 | merged                          |
+| S7  | Second copies of two crypto helper libraries                     | bundle      | −115 KiB (−0.5%); runtime no difference                                 | merged                          |
+| S8  | 32 translations inside the JS bundle (38% of it)                 | bundle      | −39.3% JS; cold start same                                              | open                            |
+| I1  | Onboarding animated WebP looping forever                         | iOS sim     | `cpu.idle` 169 → 74 ms/s, −54.8% [−57.4 … −51.6]                        | merged                          |
+| J1  | A banner's animated-SVG WebView keeps rendering on Home          | Android emu | hidden: idle CPU about −155 ms/s (−31%)                                 | cause of J2                     |
+| J2  | …and under a full-screen modal that covers it                    | Android emu | 419 → 48 ms/s (−89%), 60 → 2.8 fps                                      | merged                          |
+| J3  | A marquee animating while off-screen                             | Android emu | idle Home same, −0.7% [−1.8 … +0.8]                                     | merged (no idle win)            |
+| J4  | Header avatar animating at 60 fps                                | Android emu | at 30 fps: −3.7% [−5.2 … −2.6]                                          | superseded                      |
+| J5  | Marquee edges drawn with a mask view                             | Android emu | overlay fades: −1.0% [−2.7 … +0.1], unclear                             | dropped                         |
+| J6  | 14 screens drawing ~60 fps while untouched                       | Android emu | 25 of 30 screens near 0 fps five days later; Home still 60 fps          | partly, not attributed          |
+| M1  | An identity SDK's `largeHeap` flag raised launch peak memory 27% | Android emu | peak −15% [−21 … −10], 570 → 499 MiB                                    | merged                          |
+| M2  | One screen keeps ~20 MiB per visit                               | Android emu | +1,045 MiB over 50 round trips (one run)                                | none                            |
+| M3  | Smaller growth on five other round trips                         | Android emu | +13 to +36 MiB over 50 trips, repeated on multiple nights               | none                            |
+| R1  | Profile fires 12 requests with an undefined id                   | Android emu | 14 requests, 11 duplicates in 10 s                                      | none known                      |
+| R2  | Duplicate requests on every foreground and on Home               | Android emu | ×2 per foreground, ×3 on Home                                           | none known                      |
+| P1  | The banner WebView runs under a full-screen animation            | Android emu | 43% of app CPU in an early stage, 43–54% later                          | merged, not re-measured         |
+| N1  | Navigation and modal transitions show still spans or flashes     | Android emu | up to 4.18 s still; a tab switch flashed black for 67–83 ms             | tab fix merged, not re-measured |
 
 Method findings (an A/A that set the noise floor, a busy host, mismatched build environments, 46 PR cards) are under [Method](#method-findings).
 
@@ -37,13 +37,13 @@ Method findings (an A/A that set the noise floor, a busy host, mismatched build 
 
 ### S1. Home's list waited for one request (merged)
 
-- **Found by:** `doubletake timeline` with the app's own startup marks, 16 cold starts per side, signed in. Home was interactive at 4.6 s; 2.8 s of it (61%) was between the splash leaving and the list laying out, and extra marks put 2.31 s of that on one product-list request. Production tracing agreed: p50 1.7 s on iOS.
-- **Before → after:** time to interactive Home 4.37 s → 1.94 s, **−61.8% [−64.7 … −59.2]**.
+- **Found by:** `doubletake timeline` with the app's own startup marks, signed in. Home was interactive at 4.6 s; 2.8 s of it (61%) was between the splash leaving and the list laying out, and extra marks put 2.31 s of that on one list request. Production tracing agreed: p50 1.7 s on iOS.
+- **Before → after**, 16 launches per side: Home ready (the later of splash gone and list laid out) 4.37 s → 1.94 s; list laid out at 1.66 s, **−61.8% [−64.7 … −59.2]**.
 - **Fix:** show the list saved from the last launch while it refreshes. A server-side cache shipped too; doubletake didn't measure it.
 
 ### S2. Home waited for the auth SDK (merged)
 
-- **Before → after**, S1 and S2 together vs main, 16 launches per side: 4.16 s → **1.61 s**; time to interactive Home **−73.1% [−76.2 … −70.7]**, splash gone −25% [−32 … −19].
+- **Before → after**, S1 and S2 together vs main, 16 launches per side: Home ready 4.16 s → **1.61 s**; list laid out at 1.16 s, **−73.1% [−76.2 … −70.7]**; splash gone −25% [−32 … −19].
 - **Cause:** the splash faded only when the auth SDK reported ready, or after 5 s. On the iOS simulator that wait was 2.4 s; on Android the SDK was nearly ready anyway, so S2 adds 0.34 s there.
 - **Gap:** the iOS gain was not re-measured.
 
@@ -79,7 +79,7 @@ Method findings (an A/A that set the noise floor, a busy host, mismatched build 
 
 ### J1. A banner WebView costs a third of idle Home
 
-- **Found by:** `doubletake check --profile` (simpleperf) on idle Home: 510 ms/s and 60 fps with nothing moving. About a third of the samples were Chromium threads, and RenderThread spent 528 ms per 8 s drawing a WebView: a small animated SVG with CSS keyframes inside `react-native-webview`. WebViews were also ~18% of cold-start CPU.
+- **Found by:** `doubletake check --profile` (simpleperf) on idle Home: 510 ms/s and 60 fps with nothing moving. About a third of the samples were from WebView browser threads, and RenderThread spent 528 ms per 8 s drawing a small animated SVG with CSS keyframes in the WebView. WebViews were also ~18% of cold-start CPU.
 - **Confirmed:** the same build with the banner hidden: 499 and 490 → 336 and 343 ms/s, about **−155 ms/s (−31%)**.
 
 ### J2. …including when covered (merged)
@@ -92,7 +92,7 @@ Method findings (an A/A that set the noise floor, a busy host, mismatched build 
 | A stack screen pushed over Home                | 20               | 20               | 0%       |
 
 - **Cause:** a native full-screen `Modal` covers the banner without detaching it, and the app's overlay count missed it. The first head left it at 417 ms/s, so the fix gained a `covered` prop. A pushed native-stack screen already detached it.
-- **Cross-check with Perfetto:** 393 → 74 ms/s (−81%); the in-app Chromium and WebView renderer threads went to 0.
+- **Cross-check with Perfetto:** 393 → 74 ms/s (−81%); WebView browser and renderer threads went to 0.
 
 ### J3. A marquee animating off-screen (merged, no idle win)
 
@@ -109,7 +109,7 @@ Method findings (an A/A that set the noise floor, a busy host, mismatched build 
 
 ### J6. Screens drawing at rest (nightly crawl)
 
-- A nightly `doubletake check` crawl of ~30 screens found 14 drawing ~60 fps untouched (up to 646 ms/s). Five days later, 25 of 30 were at 0–3 fps and 20–54 ms/s. The drop happened between two nights and is **not attributed** to one change. Home and four others still drew 60 fps; on Home a profile put it on a marquee, a pulsing live dot and the avatar.
+- A nightly `doubletake check` crawl of ~30 screens found 14 drawing ~60 fps untouched (up to 646 ms/s). Five days later, 25 of 30 were at 0–3 fps and 17–54 ms/s. Two screens cooled a night earlier; most of the drop came on the last night and is **not attributed** to one change. Home and four others still drew 60 fps; on Home a profile put it on a marquee, a pulsing indicator and the avatar.
 
 ## Memory
 
@@ -123,33 +123,35 @@ Method findings (an A/A that set the noise floor, a busy host, mismatched build 
 
 ### M2–M3. Round-trip growth (unconfirmed)
 
-- 50 Home → screen → back round trips: one screen kept **+1,045 MiB** (~20 MiB a visit); three others +23 to +36 MiB. One run each; the large one never re-ran, and none has a fix yet.
+- **M2:** 50 round trips to one screen left **+1,045 MiB** (~20 MiB a visit). Follow-up attempts timed out, so this remains one observation.
+- **M3:** On undisturbed nights, five other routes repeatedly ended 50 trips with extra memory: +26–36, +28–33, +23–31, +17–25 and +13–18 MiB (ranges rounded). A device interruption invalidated one night's memory and request rows. None of these runs establishes that the retained memory is a leak.
 
 ## Requests
 
 Counted by doubletake's app probe through an in-app bridge, in two runs that agree.
 
-- **R1:** Profile sent 14 requests in 10 s, 11 of them duplicates, all to an `undefined` user id. On focus, the screen called `refetch()`, which ignores the query's `enabled` guard, before the user's id was known, and each failure retried three times.
+- **R1:** Profile sent 14 requests in 10 s, 11 of them duplicates. Twelve of the 14 targeted an `undefined` user id. On focus, the screen called `refetch()`, which ignores the query's `enabled` guard, before the user's id was known, and each failure retried three times.
 - **R2:** one status request fired twice on every foreground (a manual AppState refetch on top of React Query's focus refetch); another fired three times on Home (retries of a failing refresh).
-- **Render counts:** none. In release builds the bridge's hook was installed after React's renderer loaded, so it read 0 commits. doubletake now refuses render counts that arrive without a renderer.
+- **Render counts:** the release-build probe's hook was initially installed after React's renderer loaded. doubletake refuses render counts without a renderer; later app-side counts are listed under [Adjacent](#adjacent-results-not-doubletake).
 
-## Pack opening and Rive
+## Full-screen animation
 
 ### P1. The banner WebView runs under the reveal
 
-- One profiled purchase: the banner's WebView took ~300 ms/s (43% of app CPU) through the pack pick and tear prompt, and 225–275 ms/s (43–54%) through the card flip. The Rive tear animation used ~90 ms/s while waiting for a swipe.
+- One profiled purchase: the banner's WebView took ~300 ms/s (43% of app CPU) in the early stages. A separate system trace measured 225–275 ms/s (43–54%) later in the flow. The animation itself used ~90 ms/s while waiting for a swipe.
 - J2's fix covers the reveal overlays, but the reveal was **not re-measured**: each run costs a purchase.
 
 ## Navigation
 
 ### N1. Freezes and a flash on transitions
 
-- Filmed transitions: the longest unchanged span was 1.1–3.2 s on 11 tab, push and back transitions, and one tab switch flashed black for 67 ms. A fix for the flash shipped but was **not re-measured**. `visual.freeze` can include a screen that's legitimately still, so treat it as a lead.
+- Filmed transitions, one run per case per night: a tab switch flashed black on two consecutive nights (83 and 67 ms). Two push transitions each flashed for 33 ms on two earlier nights. A fix for the tab flash merged and was **not re-measured**.
+- On the last night, 11 tab, push and back transitions had unchanged spans of 1.1–3.2 s. Earlier peaks were 4.18 s on a push and 3.50 s on a sheet close. The sheet close ranged from 0.55 to 3.50 s across three nights. `visual.freeze` can include a screen that's legitimately still or missed frames in the recording; these are leads.
 
 ## Lists and sheets
 
-- **Lists:** no finding. Home scroll read 0 janky frames on the emulator in every run.
-- **Sheets:** see J2 (the purchase modal).
+- **Lists:** no standalone finding. Home scroll read 0 janky frames in the recurring cards and trend runs; the earlier startup stack measured 9 per side.
+- **Sheets:** see J2 for covered-screen CPU and N1 for filmed transitions.
 
 ## Method findings
 
@@ -158,6 +160,7 @@ Counted by doubletake's app probe through an in-app bridge, in two runs that agr
 - **The same build environment on both sides.** Two builds made a day apart read −2.6% CPU and **+25% peak memory**; rebuilding the base the same hour gave same/same.
 - **PR cards.** About 46 JS-only PR heads got a card (Android, four cases, 8 pairs each). **None flagged a regression.** About 93 were skipped: a stale merge base, bundled media, or a native change a JS swap can't carry.
 - **Lab state.** For about a day after a new first-run modal shipped, the emulator sat on it, and every bench in that window measured the modal instead of Home. Check the screen before trusting a night.
+- **Device ownership.** Another build was installed mid-crawl as the device hold ended. The memory and request rows from that window were excluded.
 - **Nightly trend.** Five nights of main against the previous night (two of them A/A) showed no drift. The drift test needs six nights.
 
 ## Adjacent results (not doubletake)
@@ -167,11 +170,13 @@ These were measured in the same lab with other tools. They're listed so nobody m
 - Splash → Home from screen recordings (3 runs): Android 3.10 s → 1.80 s, iOS 5.10 s → 4.55 s, for the S4 stack.
 - The onboarding animation as an H.264 video (Perfetto, 5 runs): 213 → 70 ms/s after it ends, but 249 → 622 ms/s while it plays, because the emulator decodes H.264 in software.
 - A purchase sheet that re-rendered the whole screen: 4,544 → 1,288 renders, tap → usable 499 → 353 ms (React profiler).
+- A pre-rendered avatar loop reduced idle janky frames from ~72% to 0% and fling jank from 27–75% to ~3% (Android frame stats, three runs per case).
+- On three nights, the app's own bridge reported 52,126–54,421 component renders on a live feed and 26,102–28,391 on a detail screen. It also logged two extra calls to the same endpoint on two screens on all three nights. The bridge returned early when idle, and duplicate counts grouped by method and path. These are diagnostic leads from the bridge rather than validated doubletake probe counts.
 
 ## Gaps
 
-1. iOS for S1–S3 was never re-measured.
-2. The reveal (P1) and the transition flash (N1) have no after numbers.
-3. The leaks (M2, M3) are single runs.
-4. The launch time of S6 was refused by the busy-host guard and never re-run.
-5. React render counts in release builds: none yet.
+1. No iOS A/B for S1–S3, no timed Android A/B for I1, and no rerun of the launch or idle comparisons refused by the busy-host guard during S5–S6.
+2. No after numbers for the reveal (P1), duplicate requests (R1/R2) or transition flashes (N1); no end-to-end timing for the reveal.
+3. No successful repeat for the large memory-growth case (M2), no heap attribution for the smaller cases (M3), and no verification of the native capture flow after M1.
+4. No bisect for J6's idle drop.
+5. No validated doubletake render counts for release builds.
