@@ -115,6 +115,9 @@ test("the launched activity's process from Activity Manager's records, only when
   expect(activityProcess(RECORDS, 'dev.example.app/.Other')).toBeUndefined();
   const twice = `${RECORDS}\n    * Hist  #1: ActivityRecord{1 u0 dev.example.app/.MainActivity t326}\n      app=ProcessRecord{2 10050:dev.example.app/u0a214}`;
   expect(activityProcess(twice, 'dev.example.app/.MainActivity')).toBeUndefined();
+  // A second record of the component that is detached (no process) still makes it ambiguous.
+  const detached = `${RECORDS}\n    * Hist  #1: ActivityRecord{1 u0 dev.example.app/.MainActivity t326}`;
+  expect(activityProcess(detached, 'dev.example.app/.MainActivity')).toBeUndefined();
 });
 
 test("every process of the app's uid, by any name", () => {
