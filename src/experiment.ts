@@ -378,6 +378,22 @@ function fmt(v: number | undefined): string {
   return v === undefined ? '—' : v >= 100 ? v.toFixed(0) : v.toFixed(1);
 }
 
+/** The optional film after the pairs: a refusal (no launch origin, say) is a warning, never the bench's result lost. */
+export async function filmOrWarn(
+  o: Pick<BenchOptions, 'log'> & { experiment: Pick<Experiment, 'warnings'> },
+  name: string,
+  shoot: () => Promise<string>,
+): Promise<string | undefined> {
+  try {
+    return await shoot();
+  } catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    o.log(`${name}: not filmed (${error.validator}): ${error.message}`);
+    o.experiment.warnings.push(`${name}: not filmed (${error.validator}): ${error.message}`);
+    return undefined;
+  }
+}
+
 /** One filmed block per side, never timed: a warm run, then one recorded run, put side by side. */
 async function film(o: BenchOptions, name: string): Promise<string> {
   const c = caseOf(o.bench, name);
@@ -469,7 +485,8 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     o.log(`${o.video}: refused, so not filmed`);
   else if (o.video) {
     o.log(`${o.video}: filming one block per side`);
-    o.experiment.video = await film(o, o.video);
+    const name = o.video;
+    o.experiment.video = await filmOrWarn(o, name, () => film(o, name));
   }
   await saveExperiment(o.dir, o.experiment);
   return o.experiment;

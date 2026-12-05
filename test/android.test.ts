@@ -102,17 +102,21 @@ test('the refresh period: one supported rate; multi-rate and adaptive displays r
   expect(refreshPeriod('no displays', 36)).toMatch(/lists no refresh rates/);
 });
 
-// `dumpsys activity activities` and `dumpsys activity processes` lines from an API 36 emulator (names shortened).
+// Lines of the whole `dumpsys activity activities` and `processes` output on an API 36 emulator (names shortened).
 const RECORDS = [
+  '    topResumedActivity=ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
   '    * Hist  #0: ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
   '      app=ProcessRecord{1d2aee6 10041:dev.example.app/u0a214}',
   '    * Hist  #0: ActivityRecord{89164872 u0 dev.example.other/.MainActivity t324}',
   '      app=ProcessRecord{9a1b2c3 9000:dev.example.other/u0a200}',
+  '  ResumedActivity: ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
 ].join('\n');
 
 test("the launched activity's process from Activity Manager's records, only when exactly one", () => {
   expect(activityProcess(RECORDS, 'dev.example.app/.MainActivity')).toEqual({ pid: 10041, uid: 10214 });
   expect(activityProcess(RECORDS, 'dev.example.app/.Other')).toBeUndefined();
+  // An empty dump (grep matched nothing): no record, so the launch's origin is refused, never thrown.
+  expect(activityProcess('', 'dev.example.app/.MainActivity')).toBeUndefined();
   const twice = `${RECORDS}\n    * Hist  #1: ActivityRecord{1 u0 dev.example.app/.MainActivity t326}\n      app=ProcessRecord{2 10050:dev.example.app/u0a214}`;
   expect(activityProcess(twice, 'dev.example.app/.MainActivity')).toBeUndefined();
   // A second record of the component that is detached (no process) still makes it ambiguous.

@@ -66,6 +66,15 @@ test('a short burst shows in the busiest 5 s, not diluted over the block', () =>
   expect(busiest(intervals, 5000)).toBe(8);
 });
 
+test('a counter that went back is a new process only when it can be one; else that interval counts 0', () => {
+  // A long-running process whose total dipped (a thread exited between macOS's reads): 60 s to 59 s charges nothing.
+  const old = { at: 10_000, procs: new Map([[400, at(-600_000, 60_000)]]) };
+  expect(coresBetween(old, { at: 11_000, procs: new Map([[400, at(-600_000, 59_000)]]) })).toBe(0);
+  // A pid reused by a process started in the window, within the start tolerance: its 0.3 s counts.
+  const young = { at: 0, procs: new Map([[401, at(0, 900)]]) };
+  expect(coresBetween(young, { at: 1000, procs: new Map([[401, at(500, 300)]]) })).toBe(0.3);
+});
+
 test('a reused pid (another start time) is a new process', () => {
   const a = { at: 0, procs: new Map([[400, at(-60_000, 60_000)]]) };
   const b = { at: 1000, procs: new Map([[400, at(500, 800)]]) };

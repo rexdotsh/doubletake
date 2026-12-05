@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { Refusal } from '../src/device.ts';
 import { validate } from '../src/bench.ts';
 import type { Device, LogTap } from '../src/device.ts';
-import { checkCase } from '../src/experiment.ts';
+import { checkCase, filmOrWarn } from '../src/experiment.ts';
 import { RecorderStuck, runOnce } from '../src/run.ts';
 
 test('a check records a case that throws, refused on its primary, instead of ending', async () => {
@@ -111,4 +111,21 @@ test('a recorder that cannot be stopped ends the check', async () => {
     (error: unknown) => (error instanceof RecorderStuck ? 'ended' : 'other'),
   );
   expect(await stuck).toBe('ended');
+});
+
+test('a refused film after the pairs is a warning, and the bench keeps its result', async () => {
+  const lines: string[] = [];
+  const o = { log: (line: string) => void lines.push(line), experiment: { warnings: [] as string[] } };
+  expect(
+    await filmOrWarn(o, 'cold start', () =>
+      Promise.reject(new Refusal('NoLaunchOrigin', 'no single record of the activity')),
+    ),
+  ).toBeUndefined();
+  expect(o.experiment.warnings).toEqual(['cold start: not filmed (NoLaunchOrigin): no single record of the activity']);
+  expect(await filmOrWarn(o, 'cold start', async () => 'side-by-side.mp4')).toBe('side-by-side.mp4');
+  const failed = await filmOrWarn(o, 'cold start', () => Promise.reject(new Error('adb gone'))).then(
+    () => '',
+    (error: unknown) => String(error),
+  );
+  expect(failed).toContain('adb gone');
 });
