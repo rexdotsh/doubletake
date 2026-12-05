@@ -18,7 +18,6 @@ import {
   tapDowns,
   touchDowns,
 } from './interaction.ts';
-import { steadyRate } from './perfetto.ts';
 import { phaseMetric, phaseRefusal, phasesOf } from './timeline.ts';
 import { sleep } from './sh.ts';
 import { get } from './util.ts';
@@ -521,8 +520,8 @@ async function windowRun(
         ? 'TraceStart: the trace does not show FrameTimeline running before the run began'
         : stopped === undefined || stopped < to || last === undefined || last < to
           ? "NoFrameTimeline: the trace shows no session stop and actual FrameTimeline event after the run's end, so it may not have seen all of it"
-          : !traced.vsync || !steadyRate(traced.slots, traced.vsync, from, to)
-            ? "NoRefresh: the display's refresh period was unknown or changed during the run"
+          : !traced.vsync
+            ? `NoRefresh: ${traced.noRefresh ?? "the display's refresh period is unknown"}`
             : loss
               ? `TraceLoss: the trace lost data (${loss})`
               : unknown
