@@ -61,6 +61,36 @@ export function parseSimpleperf(text: string): Profile {
   return b.done();
 }
 
+/** One simpleperf sample on the timeline: its time (ms, the clock it was recorded on), thread, and stack leaf first. */
+export type TimedSample = {
+  ms: number;
+  tid: number;
+  thread: string;
+  frames: { name: string; file: string; pc: number }[];
+};
+
+/** Every sample of a `report-sample --show-callchain` text with its `time:` and `thread_id:`, in time order. */
+export function simpleperfSamples(text: string): TimedSample[] {
+  const out: TimedSample[] = [];
+  for (const block of text.split(/^sample:$/m).slice(1)) {
+    const field = (name: string) => new RegExp(`^\\s*${name}: (.*)$`, 'm').exec(block)?.[1];
+    const ns = field('time');
+    const tid = Number(field('thread_id'));
+    const frames = [...block.matchAll(/^\s*vaddr_in_file: ([0-9a-f]+)\n\s*file: (.*)\n\s*symbol: (.*)$/gm)].map(
+      (e) => ({
+        name: e[3] ?? '?',
+        file: e[2] ?? '?',
+        pc: Number.parseInt(e[1] ?? '0', 16),
+      }),
+    );
+    if (!ns || !/^\d+$/.test(ns) || !Number.isInteger(tid) || !frames.length) continue;
+    // Nanoseconds since the epoch pass 2^53: split before converting, to keep the microseconds.
+    const ms = Number(ns.slice(0, -6) || '0') + Number(ns.slice(-6)) / 1e6;
+    out.push({ ms, tid, thread: field('thread_name') ?? '?', frames });
+  }
+  return out.toSorted((a, b) => a.ms - b.ms);
+}
+
 /** A `sample` report's call graph; each sample is one interval of the thread's time (1 ms unless it says). */
 export function parseSample(text: string): Profile {
   const interval = Number(/every (\d+(?:\.\d+)?) millisecond/.exec(text)?.[1] ?? 1);
