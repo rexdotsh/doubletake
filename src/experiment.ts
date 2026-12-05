@@ -22,6 +22,7 @@ import { INTERACTION_METRICS } from './interaction.ts';
 import { RecorderStuck, type RunResult, filmed, runOnce } from './run.ts';
 import { type Comparison, LOOKS, MIN_PAIRS, POCOCK_LEVEL, compare, median } from './stats.ts';
 import { type Experiment, type Series, type Variant, lockDevice, saveExperiment } from './store.ts';
+import { spawn } from 'node:child_process';
 import { sleep } from './sh.ts';
 import { type Clip, sideBySide } from './video.ts';
 import { get } from './util.ts';
@@ -150,6 +151,77 @@ async function quiet(o: BenchOptions): Promise<void> {
     said = true;
     await sleep(10_000);
   }
+}
+
+/** A pause between pairs at least this long (the host ran other work) re-warms both sides before the next pair. */
+const REWARM_MS = 10_000;
+
+/** How long `DOUBLETAKE_BETWEEN_PAIRS` may block (a long native build included) before the bench ends. */
+const BETWEEN_MAX_MS = 2 * 60 * 60_000;
+
+/**
+ * `DOUBLETAKE_BETWEEN_PAIRS`: a shell command run on the bench's host between pairs, between cases and before the
+ * profiles and film, never inside a pair, such as a lock queue's yield that lets queued builds run. Its output is
+ * logged as it comes. Returns how long it took; a nonzero exit, or blocking past 2 hours (its process group is
+ * killed), ends the bench.
+ */
+export function betweenPairs(log: (line: string) => void, maxMs = BETWEEN_MAX_MS): Promise<number> {
+  const cmd = process.env.DOUBLETAKE_BETWEEN_PAIRS;
+  if (!cmd) return Promise.resolve(0);
+  const started = Date.now();
+  return new Promise((resolve, reject) => {
+    const child = spawn('sh', ['-c', cmd], { stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let last = '';
+    const lines = (chunk: Buffer) => {
+      for (const line of chunk.toString().split('\n')) if (line.trim()) log((last = line.trim()));
+    };
+    child.stdout.on('data', lines);
+    child.stderr.on('data', lines);
+    let late = false;
+    const timer = setTimeout(() => {
+      late = true;
+      try {
+        process.kill(-(child.pid ?? 0), 'SIGKILL');
+      } catch {
+        // already gone
+      }
+    }, maxMs);
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      reject(new Error(`DOUBLETAKE_BETWEEN_PAIRS: ${error.message}`));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (late) reject(new Error(`DOUBLETAKE_BETWEEN_PAIRS still blocked after ${Math.round(maxMs / 60_000)} min`));
+      else if (code !== 0) reject(new Error(`DOUBLETAKE_BETWEEN_PAIRS exited ${code}${last ? `: ${last}` : ''}`));
+      else resolve(Date.now() - started);
+    });
+  });
+}
+
+/**
+ * Which side goes first in each pair: pairs after a pause and the other pairs alternate base-first and head-first
+ * each on their own, so both kinds are balanced whatever the pauses' cadence, and a lingering effect of the
+ * paused-for work lands on both sides alike.
+ */
+export function pairOrder(): (afterPause: boolean) => boolean {
+  const next = { resumed: true, ordinary: true };
+  return (afterPause) => {
+    const kind = afterPause ? 'resumed' : 'ordinary';
+    const baseFirst = next[kind];
+    next[kind] = !baseFirst;
+    return baseFirst;
+  };
+}
+
+/** A pause between pairs: recorded in the experiment at once, so a case refused after it still shows it. */
+async function paused(o: BenchOptions, name: string, before: number): Promise<number> {
+  const ms = await betweenPairs(o.log);
+  if (ms >= REWARM_MS) {
+    (o.experiment.pauses ??= []).push({ case: name, before_pair: before, s: Math.round(ms / 1000) });
+    await saveExperiment(o.dir, o.experiment);
+  }
+  return ms;
 }
 
 const round2 = (x: number) => Math.round(x * 100) / 100;
@@ -303,15 +375,26 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
   let stopped = `${maxPairs} pairs`;
   let primary: Comparison | null = null;
 
+  if (o.cases.indexOf(name) > 0) await paused(o, name, 1); // the warm-up blocks follow any pause
   o.log(`${name}: warm-up blocks (discarded)`);
   await block(o, name, c, o.base, 'warm');
   await block(o, name, c, o.head, 'warm');
+  const nextBaseFirst = pairOrder();
 
   for (let i = 0; i < maxPairs; i++) {
-    const order = i % 2 === 0 ? [o.base, o.head] : [o.head, o.base];
+    const pause = i > 0 && (await paused(o, name, i + 1)) >= REWARM_MS;
+    const baseFirst = nextBaseFirst(pause);
+    if (pause) {
+      // Other work ran on the host: both sides start the next pair from the same fresh state again, in its order.
+      o.log(`${name}: paused before pair ${i + 1}; warm-up blocks again (discarded)`);
+      const warm = baseFirst ? [o.base, o.head] : [o.head, o.base];
+      await block(o, name, c, get(warm, 0), `warm${i}`);
+      await block(o, name, c, get(warm, 1), `warm${i}`);
+    }
+    const order = baseFirst ? [o.base, o.head] : [o.head, o.base];
     const first = await block(o, name, c, get(order, 0), `p${i}`);
     const second = await block(o, name, c, get(order, 1), `p${i}`);
-    const pair: [Block, Block] = i % 2 === 0 ? [first, second] : [second, first];
+    const pair: [Block, Block] = baseFirst ? [first, second] : [second, first];
     pairs.push(pair);
     const refusal = pair[0].refused[c.primary] ?? pair[1].refused[c.primary];
     if (refusal) throw new Refusal('PrimaryRefused', `${name}: ${c.primary} refused: ${refusal}`);
@@ -470,12 +553,15 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     await compile(o, v);
     await quiet(o);
   };
+  if (o.profile && o.cases.some((c) => !o.experiment.refused_cases?.some((r) => r.case === c)))
+    await betweenPairs(o.log);
   await profiles(o, [o.base, o.head], prepare);
   const directed = o.experiment.series.filter(
     (s) => s.primary.verdict_kind === 'better' || s.primary.verdict_kind === 'worse',
   );
   if (o.autoProfile && directed.length) {
     o.log(`why: profiling ${directed.map((s) => s.case).join(', ')} (its primary moved; --why off skips this)`);
+    await betweenPairs(o.log);
     try {
       await profiles({ ...o, profile: o.autoProfile, cases: directed.map((s) => s.case) }, [o.base, o.head], prepare);
     } catch (error) {
@@ -492,6 +578,7 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   if (o.video && o.experiment.refused_cases?.some((r) => r.case === o.video))
     o.log(`${o.video}: refused, so not filmed`);
   else if (o.video) {
+    await betweenPairs(o.log);
     o.log(`${o.video}: filming one block per side`);
     const name = o.video;
     o.experiment.video = await filmOrWarn(o, name, () => film(o, name));

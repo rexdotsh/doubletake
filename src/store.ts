@@ -63,6 +63,8 @@ export type Experiment = {
   refused_cases?: { case: string; validator: string; message: string }[];
   checks: Check[];
   warnings: string[];
+  /** Pauses for other work on the host (`DOUBLETAKE_BETWEEN_PAIRS`) of 10 s or more: the case, the pair after, how long. */
+  pauses?: { case: string; before_pair: number; s: number }[];
   video?: string;
   /** `--profile`: per case and kind, profiles recorded in untimed blocks after the pairs (raw files in profiles/). */
   profiles?: ProfileResult[];
