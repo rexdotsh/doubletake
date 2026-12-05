@@ -13,7 +13,12 @@ import {
   touchDowns,
 } from '../src/interaction.ts';
 import { parseInputTrace } from '../src/perfetto.ts';
-import { ffmpegArgs } from '../src/visual.ts';
+import { decodeTimed, ffmpegPath, ffprobePath, presentationTimes, resample } from '../src/visual.ts';
+import { get } from '../src/util.ts';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const at = (...shown: number[]): Change[] => shown.map((t) => ({ begun: t, shown: t }));
 const none = () => Promise.resolve();
@@ -322,10 +327,57 @@ test('a timed window records each tap with when its command began and returned',
   ]);
 });
 
-test('frames are decoded at their presentation time, never their decode order (ffmpeg ignores the DTS)', () => {
-  const args = ffmpegArgs('v.mp4', 'info', ['-vf', 'showinfo']);
-  expect(args.indexOf('+igndts')).toBeGreaterThan(-1);
-  expect(args.indexOf('+igndts')).toBeLessThan(args.indexOf('-i'));
+test('frame times are each frame’s own PTS, refused when one is missing or goes back', () => {
+  expect(presentationTimes('0.000000\n0.016667\n1.500000,\n')).toEqual([0, 16.667, 1500]);
+  expect(refusal(() => presentationTimes('0.0\nN/A\n0.1\n'))).toBe('NoFrameTimes');
+  expect(refusal(() => presentationTimes('0.0\n0.567\n0.550\n'))).toBe('FrameTimesOutOfOrder');
+});
+
+test('a variable-rate recording resamples to 60 fps by presentation time, each slot the frame then on screen', () => {
+  const [a, b, c] = [new Uint8Array([1]), new Uint8Array([2]), new Uint8Array([3])];
+  const slots = resample({ frames: [a, b, c], times: [0, 40, 100] });
+  expect(slots.map((f) => f[0])).toEqual([1, 1, 1, 2, 2, 2, 3]);
+});
+
+const tools = [ffmpegPath(), ffprobePath()].every((t) => spawnSync(t, ['-version']).status === 0);
+test.skipIf(!tools)('a variable-rate H.264 clip with B-frames decodes at its frames’ presentation times', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'doubletake-vfr-'));
+  try {
+    const file = join(dir, 'vfr.mp4');
+    // 30 frames, the second half shown 100 ms apart instead of 33: their PTS say so, whatever the decode order.
+    const made = spawnSync(ffmpegPath(), [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc=size=144x312:rate=30',
+      '-frames:v',
+      '30',
+      '-vf',
+      "setpts='if(lt(N,15),N/30,0.5+(N-15)*0.1)/TB'",
+      '-fps_mode',
+      'passthrough',
+      '-c:v',
+      'libx264',
+      '-bf',
+      '2',
+      '-g',
+      '12',
+      '-video_track_timescale',
+      '600',
+      file,
+    ]);
+    if (made.status !== 0) return;
+    const { frames, times } = await decodeTimed(file);
+    expect(frames).toHaveLength(30);
+    expect(Math.round(get(times, 14))).toBe(467);
+    expect(Math.round(get(times, 15))).toBe(500);
+    expect(Math.round(get(times, 29))).toBe(1900);
+    expect(times.every((t, i) => i === 0 || t > get(times, i - 1))).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test("a recording's open, timed at its frames' presentation times, answers at once", () => {
