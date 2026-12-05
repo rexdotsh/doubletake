@@ -62,6 +62,18 @@ test('a frame whose present is unverified refuses the tap it could have answered
   ];
   expect(refusal(() => responses([{ at: 100, until: 500 }], frames))).toBe('UnknownPresent');
   expect(responses([{ at: 110, until: 500 }], frames)).toEqual([{ first: 30, settle: 30 }]);
+  // One after the first confirmed present keeps the first change and refuses only the settle.
+  const late: Change[] = [
+    { begun: 120, shown: 140 },
+    { begun: 200, shown: 230, unverified: true },
+  ];
+  const kept = responses([{ at: 100, until: 1000 }], late);
+  expect(kept).toEqual([{ first: 40, unknown: true }]);
+  const values: Record<string, number> = {};
+  const refused: Record<string, string> = {};
+  interactionValues(kept, values, refused);
+  expect(values['interaction.p50']).toBe(40);
+  expect(refused['interaction.settle']).toStartWith('UnknownPresent');
 });
 
 test('a later action never answers a tap, and one still moving at its cutoff has no settle', () => {
@@ -120,6 +132,16 @@ test("a late touch-up never passes for the next tap's touch-down: a tap must own
     { kind: 'tap', start: 1040, done: 1200 },
   ];
   expect(refusal(() => touchDowns([950, 1060, 1100, 1110], inputs, 2000))).toBe('UnpairedTouch');
+});
+
+test("a touch logged while no action's command ran refuses instead of pairing a late swipe-up with a tap", () => {
+  // The swipe returns at 1000 and logs its up at 1060; the tap runs 1040–1200 with its down at 1100 and its up
+  // logged late at 1300. 1060 and 1100 would pass as the tap's pair; 1300, outside every command, refuses.
+  const inputs: Input[] = [
+    { kind: 'swipe', start: 700, done: 1000 },
+    { kind: 'tap', start: 1040, done: 1200 },
+  ];
+  expect(refusal(() => touchDowns([750, 900, 1060, 1100, 1300], inputs, 2000))).toBe('LateTouch');
 });
 
 test('any step that can move the screen ends the time a tap before it may be answered in', () => {
@@ -223,6 +245,9 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
       ...frame(6, 42, 1080, 1090, 504),
       ...frame(7, 42, 1110, 1120, 505),
       ...display(105, 505, 1115, 1140, 5),
+      // Frame 8's end packet is lost: its start alone is a frame of unknown present.
+      packet(int(8, boot(1150)), msg(76, msg(4, int(1, 8), int(3, 506), int(4, 42), int(6, 1)))),
+      ...display(106, 506, 1155, 1170),
     ].flat(),
   );
   const got = parseInputTrace(trace, 42);
@@ -234,6 +259,7 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
     { begun: 1080, shown: 1080, unverified: true },
     { begun: 1060, shown: 1090 },
     { begun: 1110, shown: 1140, unverified: true },
+    { begun: 1150, shown: 1170, unverified: true },
   ]);
   expect(got.realtime).toBe(-WALL);
   expect(() => parseInputTrace(new Uint8Array(packet(int(8, 1))), 42)).toThrow('clock snapshot');

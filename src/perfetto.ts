@@ -169,6 +169,8 @@ export function parseInputTrace(trace: Uint8Array, pid: number): InputTrace {
     if ('display' in started) presents.set(started.display, { t, unknown: started.unknown });
     else surfaces.push(started);
   }
+  // A start whose end packet never came (lost, or past the trace's end) is a frame of unknown present.
+  for (const started of open.values()) if (!('display' in started)) surfaces.push({ ...started, unknown: true });
   const frames = surfaces.flatMap(({ begun, token, unknown }): Change[] => {
     if (dropped.has(token)) return [];
     const present = presents.get(token);

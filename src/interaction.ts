@@ -20,7 +20,7 @@ const STILL_MS = 300;
  */
 export type Change = { begun: number; shown: number; unverified?: true };
 /** One tap: ms from its touch-down to its first visible change, and to the last change before the screen held still. */
-export type Response = { first: number; settle?: number };
+export type Response = { first: number; settle?: number; unknown?: true };
 /**
  * Each UI-driving thing a timed window did, in order: a tap or swipe (a gesture), or another step that can move
  * the screen (launch, open, maestro, shell…), with when its command began and returned (host clock).
@@ -42,18 +42,21 @@ export function percentile(values: readonly number[], p: number): number {
  */
 export function responses(taps: readonly Tap[], changes: readonly Change[]): Response[] {
   return taps.map(({ at: tap, until }, k) => {
-    if (changes.some((c) => c.unverified && c.begun >= tap && c.begun < until))
+    const unverified = changes.filter((c) => c.unverified && c.begun >= tap && c.begun < until);
+    const inWindow = changes.filter((c) => !c.unverified && c.begun >= tap && c.shown > tap && c.shown <= until);
+    const [head] = inWindow;
+    // An unconfirmed frame begun no later than the first confirmed one could have been the answer.
+    if (unverified.some((c) => !head || c.begun <= head.begun))
       throw new Refusal(
         'UnknownPresent',
         `tap ${k + 1} of ${taps.length}: the app drew a frame whose present time the trace could not confirm, so its first change cannot be timed`,
       );
-    const inWindow = changes.filter((c) => !c.unverified && c.begun >= tap && c.shown > tap && c.shown <= until);
-    const [head] = inWindow;
     if (!head)
       throw new Refusal(
         'NoResponse',
         `tap ${k + 1} of ${taps.length} changed nothing on screen before the next action or the end of the run: does it hit a control, and is the step after it long enough?`,
       );
+    if (unverified.length) return { first: head.shown - tap, unknown: true };
     let last = head.shown;
     for (const c of inWindow) {
       if (c.shown - last >= STILL_MS) break;
@@ -82,8 +85,12 @@ export function interactionValues(
   else
     refused['interaction.p95'] =
       `TailTooShort: ${n} tap${n === 1 ? '' : 's'} in the run; a 95th percentile needs at least ${MIN_TAIL} (repeat the tap)`;
+  const unknown = measured.findIndex((r) => r.unknown);
   const unsettled = measured.findIndex((r) => r.settle === undefined);
-  if (unsettled < 0) values['interaction.settle'] = median(measured.map((r) => r.settle ?? 0));
+  if (unknown >= 0)
+    refused['interaction.settle'] =
+      `UnknownPresent: after tap ${unknown + 1} the app drew a frame whose present time the trace could not confirm, so when the screen settled cannot be timed`;
+  else if (unsettled < 0) values['interaction.settle'] = median(measured.map((r) => r.settle ?? 0));
   else
     refused['interaction.settle'] =
       `NotSettled: after tap ${unsettled + 1} the screen was still changing ${STILL_MS} ms before the next tap or the end: leave more time between taps, or ignore the animating region`;
@@ -95,8 +102,8 @@ const LOG_LAG_MS = 50;
 /**
  * The taps among `inputs`, from the app's touch dispatch times (host clock, sorted). UIKit's line does not say
  * the phase, so the pairing is strict: a dispatch belongs to the action whose command was running, or had
- * returned at most LOG_LAG_MS before; one that fits two actions refuses; and a tap must own exactly two, its
- * down and its up, else a late up could pass for the next tap's down. A tap is answered by the next action's
+ * returned at most LOG_LAG_MS before; one that fits two actions, or none, refuses; and a tap must own exactly
+ * two, its down and its up, else a late up could pass for the next tap's down. A tap is answered by the next action's
  * start, the last one by `end`.
  */
 export function touchDowns(dispatches: readonly number[], inputs: readonly Input[], end: number): Tap[] {
@@ -113,6 +120,12 @@ export function touchDowns(dispatches: readonly number[], inputs: readonly Input
       );
     return fits[0];
   });
+  const orphan = dispatches.findIndex((_, i) => owner[i] === undefined);
+  if (orphan >= 0)
+    throw new Refusal(
+      'LateTouch',
+      `the app logged a touch while no action's command ran (over ${LOG_LAG_MS} ms after one returned): whose touch it was cannot be told`,
+    );
   return inputs.flatMap((input, k) => {
     if (input.kind !== 'tap') return [];
     const own = dispatches.filter((_, i) => owner[i] === k);
