@@ -74,6 +74,12 @@ test('a frame whose present is unverified refuses the tap it could have answered
   interactionValues(kept, values, refused);
   expect(values['interaction.p50']).toBe(40);
   expect(refused['interaction.settle']).toStartWith('UnknownPresent');
+  // Begun after the confirmed frame began but before it was shown, it could still have been shown first.
+  const between: Change[] = [
+    { begun: 120, shown: 140 },
+    { begun: 130, shown: 135, unverified: true },
+  ];
+  expect(refusal(() => responses([{ at: 100, until: 1000 }], between))).toBe('UnknownPresent');
 });
 
 test('a later action never answers a tap, and one still moving at its cutoff has no settle', () => {
@@ -110,70 +116,41 @@ test('tap metrics refuse a short tail, no taps and an unsettled tap, and keep th
   expect(empty['interaction.p50']).toStartWith('NoTaps');
 });
 
-test("a tap's touch-down is the first touch the app logged while its command ran, or just after", () => {
-  const inputs: Input[] = [
-    { kind: 'tap', start: 800, done: 1000 },
-    { kind: 'swipe', start: 1500, done: 2000 },
-    { kind: 'tap', start: 2800, done: 3000 },
-  ];
-  // Tap: down and up. Swipe: down, moves, up. Tap: down and up logged 20 and 30 ms after AXe returned.
-  const touches = [940, 948, 1700, 1750, 1800, 1950, 3020, 3030];
-  expect(touchDowns(touches, inputs, 4000)).toEqual([
-    { at: 940, until: 1500 },
+const taps = (...spans: [number, number][]): Input[] => spans.map(([start, done]) => ({ start, done }));
+
+test("a tap's touch-down is the first of exactly two touches in its span, which ends 50 ms after it returned", () => {
+  // The second tap's down and up are logged 20 and 30 ms after AXe returned.
+  expect(touchDowns([940, 948, 3020, 3030], taps([800, 1000], [2800, 3000]), 4000)).toEqual([
+    { at: 940, until: 2800 },
     { at: 3020, until: 4000 },
   ]);
-  expect(refusal(() => touchDowns([940, 948], inputs, 4000))).toBe('NoTouch');
+  expect(refusal(() => touchDowns([940, 948], taps([800, 1000], [2800, 3000]), 4000))).toBe('NoTouch');
+  // A late up that falls into the next tap's span leaves one tap with one touch and the next with three.
+  expect(refusal(() => touchDowns([950, 1100, 1110, 1120], taps([800, 1000], [1060, 1200]), 2000))).toBe(
+    'UnpairedTouch',
+  );
 });
 
-test("a late touch-up never passes for the next tap's touch-down: a tap must own exactly a down and an up", () => {
-  // A returns at 1000, B starts at 1040; A's up is logged at 1060, B's down and up at 1100 and 1110.
-  const inputs: Input[] = [
-    { kind: 'tap', start: 800, done: 1000 },
-    { kind: 'tap', start: 1040, done: 1200 },
-  ];
-  expect(refusal(() => touchDowns([950, 1060, 1100, 1110], inputs, 2000))).toBe('UnpairedTouch');
+test('a touch between two spans refuses; touches outside the first and last span are not the run’s', () => {
+  expect(refusal(() => touchDowns([940, 948, 1500, 3020, 3030], taps([800, 1000], [2800, 3000]), 4000))).toBe(
+    'LateTouch',
+  );
+  // A touch in the untimed drain after the last span (or before the first) does not refuse a valid run.
+  expect(touchDowns([700, 940, 948, 3600], taps([800, 1000]), 4000)).toEqual([{ at: 940, until: 4000 }]);
 });
 
-test("a touch logged while no action's command ran refuses instead of pairing a late swipe-up with a tap", () => {
-  // The swipe returns at 1000 and logs its up at 1060; the tap runs 1040–1200 with its down at 1100 and its up
-  // logged late at 1300. 1060 and 1100 would pass as the tap's pair; 1300, outside every command, refuses.
-  const inputs: Input[] = [
-    { kind: 'swipe', start: 700, done: 1000 },
-    { kind: 'tap', start: 1040, done: 1200 },
-  ];
-  expect(refusal(() => touchDowns([750, 900, 1060, 1100, 1300], inputs, 2000))).toBe('LateTouch');
+test('spans that overlap refuse instead of guessing whose touch is whose', () => {
+  expect(refusal(() => touchDowns([970, 990, 1030, 1055], taps([800, 1000], [1000, 1070]), 2000))).toBe(
+    'AmbiguousTouch',
+  );
 });
 
-test('any step that can move the screen ends the time a tap before it may be answered in', () => {
-  const ios: Input[] = [
-    { kind: 'tap', start: 800, done: 1000 },
-    { kind: 'step', start: 1300, done: 1500 },
-  ];
-  expect(touchDowns([940, 948], ios, 4000)).toEqual([{ at: 940, until: 1300 }]);
-  // Android: the next step's host start, on the trace's clock.
-  const android: Input[] = [{ kind: 'tap' }, { kind: 'step', start: 1300, done: 1500 }, { kind: 'tap' }];
-  expect(tapDowns([10, 30], android, 99, (t) => t - 1250)).toEqual([
-    { at: 10, until: 50 },
+test('trace touch-downs pair with the taps sent, in order, or refuse', () => {
+  expect(tapDowns([10, 30], taps([0, 1], [2, 3]), 99)).toEqual([
+    { at: 10, until: 30 },
     { at: 30, until: 99 },
   ]);
-});
-
-test('a touch that fits two back-to-back taps refuses instead of passing a touch-up off as a touch-down', () => {
-  // Commands return at 1000 and 1070; the second began as the first returned. 1030 could be either tap's.
-  const inputs: Input[] = [
-    { kind: 'tap', start: 800, done: 1000 },
-    { kind: 'tap', start: 1000, done: 1070 },
-  ];
-  expect(refusal(() => touchDowns([970, 990, 1030, 1055], inputs, 2000))).toBe('AmbiguousTouch');
-});
-
-test('trace touch-downs pair with the actions sent, in order, or refuse', () => {
-  const inputs: Input[] = [{ kind: 'tap' }, { kind: 'swipe' }, { kind: 'tap' }];
-  expect(tapDowns([10, 20, 30], inputs, 99, (t) => t)).toEqual([
-    { at: 10, until: 20 },
-    { at: 30, until: 99 },
-  ]);
-  expect(refusal(() => tapDowns([10, 20], inputs, 99, (t) => t))).toBe('InputMismatch');
+  expect(refusal(() => tapDowns([10], taps([0, 1], [2, 3]), 99))).toBe('InputMismatch');
 });
 
 test('a slow fade counts as a change once it has moved far enough, not on every frame', () => {
@@ -283,9 +260,18 @@ test('tap metrics need a run that taps, and p95 needs 20 taps', () => {
   expect(() => validate({ cases: { t: { run: [{ scroll: 'down' }], primary: 'interaction.p50' } } })).toThrow(
     'run taps',
   );
+  for (const other of [
+    { swipe: { from: [0.5, 0.8], to: [0.5, 0.2] } },
+    { open: 'app://b' },
+    { shell: 'true' },
+    'launch',
+  ])
+    expect(() =>
+      validate({ cases: { t: { run: [{ repeat: [tap, other], times: 2 }], primary: 'interaction.p50' } } }),
+    ).toThrow('runs only taps, sleeps and waits');
 });
 
-test('a timed window records every gesture and every step that can move the screen, in order', async () => {
+test('a timed window records each tap with when its command began and returned', async () => {
   const device: Device = {
     platform: 'ios',
     id: 'sim',
@@ -322,10 +308,9 @@ test('a timed window records every gesture and every step that can move the scre
     consumed: new Set(),
     inputs,
   };
-  await runSteps(
-    [{ tap: [0.5, 0.5] }, { sleep: '1ms' }, { open: 'app://b' }, { swipe: { from: [0.5, 0.8], to: [0.5, 0.2] } }],
-    state,
-  );
-  expect(inputs.map((i) => i.kind)).toEqual(['tap', 'step', 'swipe']);
-  expect(inputs.every((i) => i.start !== undefined && i.done !== undefined)).toBe(true);
+  await runSteps([{ tap: [0.5, 0.5] }, { sleep: '1ms' }, { tap: [0.5, 0.5] }], state);
+  expect(inputs).toEqual([
+    { start: 1, done: 2 },
+    { start: 1, done: 2 },
+  ]);
 });

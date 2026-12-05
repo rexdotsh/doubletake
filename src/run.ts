@@ -406,11 +406,7 @@ async function windowRun(
   filming.trace = undefined;
   const timed = traced
     ? tapMetrics(
-        () =>
-          responses(
-            tapDowns(traced.downs, inputs, end + ctx.offset + traced.realtime, (t) => t + ctx.offset + traced.realtime),
-            traced.frames,
-          ),
+        () => responses(tapDowns(traced.downs, inputs, end + ctx.offset + traced.realtime), traced.frames),
         values,
         refused,
       )
