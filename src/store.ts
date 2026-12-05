@@ -67,6 +67,10 @@ export type Experiment = {
   /** `--profile`: per case and kind, profiles recorded in untimed blocks after the pairs (raw files in profiles/). */
   profiles?: ProfileResult[];
   profile_refusals?: ProfileRefusal[];
+  /** The command line that made it, on the machine with the device (`doubletake` left out). */
+  invocation?: string[];
+  /** `--host`: the machine it ran on, as the local copy records it. */
+  via?: { ssh: string; init?: string };
 };
 
 export function home(): string {

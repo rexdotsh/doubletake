@@ -16,7 +16,15 @@ import type { Platform } from './metrics.ts';
 import { type Host, OWNER_ENV, OWNER_FILE, runRemote, sendArtifact } from './remote.ts';
 import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
-import { type Experiment, type Variant, claimExperiment, home, loadExperiment, newId } from './store.ts';
+import {
+  type Experiment,
+  type Variant,
+  claimExperiment,
+  home,
+  loadExperiment,
+  newId,
+  saveExperiment,
+} from './store.ts';
 import { ffmpegPath, ffprobePath } from './visual.ts';
 import { CLAIM_ENV, detach, jobId, progress } from './jobs.ts';
 import { openExperiment } from './open.ts';
@@ -285,7 +293,9 @@ async function remote(command: 'bench' | 'check', file: string, ssh: string, fla
     ],
   });
   if (!fetched) return;
-  const { experiment } = await loadExperiment(id);
+  const { dir, experiment } = await loadExperiment(id);
+  experiment.via = { ssh, ...(flags['host-init'] && { init: flags['host-init'] }) };
+  await saveExperiment(dir, experiment);
   out(flags.json ? JSON.stringify(experiment, null, 2) : summary(experiment));
 }
 
@@ -370,14 +380,18 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     series: [],
     checks: [],
     warnings: [],
+    invocation: process.argv.slice(2),
   };
   log(`doubletake ${id}: ${device.name} (${device.os}), ${cases.length} case(s), results in ${dir}`);
   const queue = { budgetMs: flags.queue ? ms(flags.queue) : 30 * 60_000, waitedMs: 0 };
   if (flags.why !== undefined && flags.why !== 'auto' && flags.why !== 'off')
     throw new Error(`--why is auto or off, not ${flags.why}`);
   const settings = { pairs: int(flags['profile-pairs'], 'profile-pairs') ?? 6, metro: flags.metro, symbols };
+  if (settings.pairs < 1 && (flags.profile || flags.why === 'auto'))
+    throw new Error('--profile-pairs must be at least 1 with --profile or --why auto');
   const profile = flags.profile ? settings : undefined;
-  const autoProfile = command === 'bench' && !flags.profile && flags.why !== 'off' ? settings : undefined;
+  const autoProfile =
+    command === 'bench' && !flags.profile && flags.why !== 'off' && settings.pairs > 0 ? settings : undefined;
   const common = {
     device,
     bench: loaded,
@@ -505,10 +519,10 @@ async function why(ref: string | undefined, flags: Flags): Promise<void> {
     .filter(Boolean)
     .map((l): unknown => JSON.parse(l))
     .filter(isBlockLoad);
-  const all = whyOf(experiment, blocks).filter((w) => !flags.case?.length || flags.case.includes(w.case));
   if (!experiment.series.length && !experiment.refused_cases?.length)
     throw new Error(`${experiment.id} has no compared case: why explains a bench`);
-  out(flags.format === 'json' ? JSON.stringify(all, null, 2) : whyText(experiment, all));
+  const result = whyOf(experiment, blocks, flags.case);
+  out(flags.format === 'json' ? JSON.stringify(result, null, 2) : whyText(result));
 }
 
 async function bundle(files: (string | undefined)[]): Promise<void> {

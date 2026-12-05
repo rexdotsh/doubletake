@@ -252,6 +252,8 @@ What you get, per case and kind: top functions by self and total time, top modul
 | `renders`, `duplicates`, `requests` | the probe's per-component renders and requests, when their metric moved                                      |
 | `frames`, `mover`                   | any other secondary that moved (frames, taps, memory, requests)                                              |
 
+Verdicts (declared metrics, host load, the probe) come first. Undeclared phases (only with 6+ pairs, their interval clear of zero and a signed-rank p under 5% split over the case's undeclared phases) and profile rows are listed apart as leads: each is tested alone, not corrected with the rest. Probe facts need both sides' counts; a component missing from a capped list is unknown, never 0. Next commands are rebuilt from the bench's recorded command line (quoted; a `--host` record names the host whose paths they are; older records say they cannot be exact). `--format json` gives `{ id, cases, refused }`.
+
 A bench profiles a case after its pairs when its primary decided a direction (`--why auto`, the default; `--why off` profiles only with `--profile`), so `why` has a profile diff to read. Without one, the first next step is the exact `--pairs 0 --profile` command for that case; an underpowered primary gets the `--pairs` it needs, and uneven host load a rerun on a quiet machine.
 
 ## How a verdict is made

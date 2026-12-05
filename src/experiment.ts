@@ -445,7 +445,16 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   );
   if (o.autoProfile && directed.length) {
     o.log(`why: profiling ${directed.map((s) => s.case).join(', ')} (its primary moved; --why off skips this)`);
-    await profiles({ ...o, profile: o.autoProfile, cases: directed.map((s) => s.case) }, [o.base, o.head], prepare);
+    try {
+      await profiles({ ...o, profile: o.autoProfile, cases: directed.map((s) => s.case) }, [o.base, o.head], prepare);
+    } catch (error) {
+      // Profiles explain a verdict; failing to record them never costs the verdict.
+      const reason = `auto-profile failed: ${error instanceof Error ? error.message : String(error)}`;
+      o.log(`why: ${reason}`);
+      for (const s of directed)
+        if (!o.experiment.profiles?.some((p) => p.case === s.case))
+          (o.experiment.profile_refusals ??= []).push({ case: s.case, reason });
+    }
   }
   o.experiment.warnings.push(...compileWarnings(o.experiment.plan));
   o.experiment.decided = !o.experiment.refused_cases?.length && o.experiment.series.every((s) => s.primary.decided);
