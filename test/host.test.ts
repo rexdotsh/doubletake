@@ -119,3 +119,14 @@ test('the busiest 5 s names what used the most in them, not over the block', () 
   expect(seen.busiestTop.map((t) => t.name)).toEqual(['mds', 'emulator']);
   expect(seen.busiest).toBe(6);
 });
+
+test('an exited process not yet reaped is not new work: its whole life would land in one interval', () => {
+  // macOS ps while an emulator's qemu exits: same pid, `(name)` for a command, its lifetime CPU (10 min); and a zombie.
+  const out =
+    '  500     1 10:01.50 (qemu-system-aarc)\n  502     1  0:00.00 <defunct>\n  501     1  0:00.40 /usr/bin/clang -c a.c\n';
+  expect(parsePs(out).map((p) => p.pid)).toEqual([501]);
+  const a = { at: 0, byProc: new Map([['500 /emu/qemu-system-aarch64 -avd a', 600_000]]) };
+  const b = { at: 5000, byProc: new Map(parsePs(out).map((p) => [`${p.pid} ${p.command}`, p.cpuMs])) };
+  // Only the new clang counts; the exited qemu's 601.5 s would have read as 120 cores.
+  expect(coresBetween(a, b)).toBe(0.08);
+});

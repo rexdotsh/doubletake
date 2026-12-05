@@ -18,9 +18,10 @@ export function psTime(text: string): number {
 export function parsePs(out: string): Proc[] {
   return out.split('\n').flatMap((line) => {
     const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-    return match
-      ? [{ pid: Number(match[1]), ppid: Number(match[2]), cpuMs: psTime(match[3] ?? '0'), command: match[4] ?? '' }]
-      : [];
+    // An exiting process shows as `(name)` (macOS can no longer read its arguments) with its whole life's CPU under a
+    // new command, so as a new process all of it would land in one interval; it was counted as it ran. Zombies too.
+    if (!match || /^(\(.*\)|<defunct>)$/.test(match[4]?.trim() ?? '')) return [];
+    return [{ pid: Number(match[1]), ppid: Number(match[2]), cpuMs: psTime(match[3] ?? '0'), command: match[4] ?? '' }];
   });
 }
 
