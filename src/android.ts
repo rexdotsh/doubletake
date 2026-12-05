@@ -1,8 +1,10 @@
-import { readdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type Device, type Point, type Recording, isPoint, logTap } from './device.ts';
+import { type Device, type Point, type Recording, Refusal, isPoint, logTap } from './device.ts';
 import { parseSdkLine } from './events.ts';
 import { maestroCommands, maestroInline } from './maestro.ts';
+import { INPUT_TRACE_CONFIG, parseInputTrace } from './perfetto.ts';
 import { run, sleep, stop, stream } from './sh.ts';
 import { parseTaskStats } from './threads.ts';
 import { androidMark, logcatLine } from './timeline.ts';
@@ -82,17 +84,21 @@ export async function androidDevice(want?: string): Promise<Device> {
   )
     .split('\n')
     .map((s) => s.trim());
-  return device(
-    serial,
-    adb,
-    shell,
-    `${model ?? 'Android'}${qemu === '1' ? ' (emulator)' : ''}`,
-    `${release ?? '?'} (API ${sdk ?? '?'})`,
-  );
+  return device(serial, adb, shell, {
+    name: `${model ?? 'Android'}${qemu === '1' ? ' (emulator)' : ''}`,
+    os: `${release ?? '?'} (API ${sdk ?? '?'})`,
+    api: Number(sdk),
+  });
 }
 
-function device(serial: string, adb: Adb, shell: (cmd: string) => Promise<string>, name: string, os: string): Device {
+function device(
+  serial: string,
+  adb: Adb,
+  shell: (cmd: string) => Promise<string>,
+  { name, os, api }: { name: string; os: string; api: number },
+): Device {
   const components = new Map<string, string>();
+  let traceable: boolean | undefined;
   const component = async (pkg: string) => {
     const known = components.get(pkg);
     if (known) return known;
@@ -229,7 +235,45 @@ function device(serial: string, adb: Adb, shell: (cmd: string) => Promise<string
       reset: async (pkg) => void (await shell(`dumpsys gfxinfo ${pkg} reset`)),
       read: async (pkg) => parseGfxinfo(await shell(`dumpsys gfxinfo ${pkg}`)),
     },
-    async input(pkg, actions) {
+    async traceInput(pid) {
+      // API 34 can register the input data source without the config this trace sends (android_input_event_config
+      // came later), and not every newer build registers it (some only on userdebug): need 35+ and ask perfetto.
+      traceable ??=
+        api >= MIN_INPUT_TRACE_API &&
+        (await shell('perfetto --query 2>/dev/null | grep -c android.input.inputevent || true')).trim() !== '0';
+      if (!traceable)
+        throw new Refusal(
+          'NotOnThisPlatform',
+          `tap latency on Android needs Perfetto's input trace (android.input.inputevent), which ${os} does not offer`,
+        );
+      const remote = `/data/misc/perfetto-traces/doubletake-${Date.now()}.pftrace`;
+      const config = Buffer.from(INPUT_TRACE_CONFIG).toString('base64');
+      // --background-wait returns once every data source has started, printing the tracing process's pid.
+      const out = await shell(`echo ${config} | base64 -d | perfetto --background-wait --txt -c - -o ${remote}`);
+      const tracer = /^\s*(\d+)\s*$/m.exec(out)?.[1];
+      if (!tracer) throw new Error(`perfetto did not start: ${out.trim()}`);
+      return {
+        async stop() {
+          // FrameTimeline writes a frame once a later composition retires its present fence: redraw the status bar's
+          // demo clock (prepare's 12:00) so the last tap's frames reach the trace. SIGTERM then makes perfetto write
+          // the trace; wait for it to exit, at most 10 s.
+          const left = await shell(
+            `${demoClock('1201')}; sleep 0.3; ${demoClock('1200')}; sleep 0.3; kill -TERM ${tracer}; for i in $(seq 100); do kill -0 ${tracer} 2>/dev/null || exit 0; sleep 0.1; done; echo running`,
+          );
+          if (left.includes('running')) throw new Error('perfetto did not finish its trace within 10 s');
+          const dir = await mkdtemp(join(tmpdir(), 'doubletake-'));
+          try {
+            const local = join(dir, 'input.pftrace');
+            await adb('pull', remote, local);
+            return parseInputTrace(await readFile(local), pid);
+          } finally {
+            await shell(`rm -f ${remote}`);
+            await rm(dir, { recursive: true, force: true });
+          }
+        },
+      };
+    },
+    async input(pkg, actions, _alerts, sent) {
       const { w, h } = await screen();
       const dp = Number(/(\d+)\s*$/.exec((await shell('wm density')).trim())?.[1] ?? 160) / 160;
       const px = (at: Point): [number, number] =>
@@ -239,13 +283,21 @@ function device(serial: string, adb: Adb, shell: (cmd: string) => Promise<string
         return maestroInline(serial, pkg, maestroCommands(actions, px));
       const xy = (at: Point) => px(at).map(Math.round).join(' ');
       for (const a of actions) {
+        const start = Date.now();
         if ('swipe' in a) await shell(`input swipe ${xy(a.swipe.from)} ${xy(a.swipe.to)} ${a.swipe.duration}`);
         else if (isPoint(a.tap)) await shell(`input tap ${xy(a.tap)}`);
+        sent?.(start, Date.now());
       }
       return undefined;
     },
   };
 }
+
+/** The first API level whose input trace takes `android_input_event_config`. */
+const MIN_INPUT_TRACE_API = 35;
+
+const demoClock = (hhmm: string) =>
+  `am broadcast -a com.android.systemui.demo -e command clock -e hhmm ${hhmm} >/dev/null`;
 
 /** Device clock minus host clock, from the midpoint of one `date` round trip (a few ms on a local emulator). */
 async function clockOffset(shell: (cmd: string) => Promise<string>): Promise<number> {

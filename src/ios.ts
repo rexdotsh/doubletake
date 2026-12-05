@@ -56,6 +56,9 @@ sec, usec = struct.unpack_from('<QQ', buf, 120)
 print(sec * 1000 + usec / 1000)
 `;
 
+// UIKit's debug log line for each touch it sends to the app's windows (down, each move, up), in the app's process.
+const TOUCH_LINE = 'Sending UIEvent type: 0; subtype: 0; to windows:';
+
 async function processStart(pid: number): Promise<number> {
   return Number((await run('/usr/bin/python3', ['-c', PROC_START, String(pid)])).stdout.trim());
 }
@@ -190,7 +193,7 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
     },
     async logs(appId) {
       const executable = executables.get(appId);
-      const lines = ['[doubletake]', '[perf-mark]', 'Running \\"']
+      const lines = ['[doubletake]', '[perf-mark]', 'Running \\"', TOUCH_LINE]
         .map((text) => `eventMessage CONTAINS "${text}"`)
         .join(' OR ');
       const predicate = executable ? `process == "${executable}" AND (${lines})` : lines;
@@ -207,7 +210,9 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
           const pid = typeof writer === 'number' ? writer : undefined;
           const event = parseSdkLine(message);
           if (event) return pid === undefined ? event : { ...event, pid };
-          return typeof time === 'string' ? iosMark(message, osLogTime(time), pid) : null;
+          if (typeof time !== 'string') return null;
+          if (message.startsWith(TOUCH_LINE)) return { kind: 'touch', t: osLogTime(time), pid };
+          return iosMark(message, osLogTime(time), pid);
         },
       );
     },
@@ -238,10 +243,10 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
       // After setup and before the window: the app on screen sets the orientation AXe's points follow.
       if (input) screen = await input.screen();
     },
-    async input(_appId, actions, alerts) {
+    async input(_appId, actions, alerts, sent) {
       if (!input) throw new Error('taps and swipes on the iOS Simulator need AXe: brew install cameroncooke/axe/axe');
       screen ??= await input.screen();
-      await input.input(screen, actions, alerts);
+      await input.input(screen, actions, alerts, sent);
     },
   };
 }

@@ -18,6 +18,8 @@ export type SdkEvent = (
   | { kind: 'frame'; t: number; missed: number; late: number }
   | { kind: 'request'; t: number; bytes: number }
   | { kind: 'commit'; t: number; ms: number }
+  /** A touch the app's UI framework dispatched (down, move or up), timed by its log. */
+  | { kind: 'touch'; t: number }
 ) & { pid?: number };
 
 export type Counters = {

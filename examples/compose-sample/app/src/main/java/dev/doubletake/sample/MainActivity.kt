@@ -4,6 +4,9 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,8 +56,21 @@ fun Home() {
     withFrameNanos {}
     Doubletake.mark("home")
   }
-  LazyColumn(Modifier.fillMaxSize().background(Color.White)) {
-    items(2000) { i -> Row(i) }
+  var on by remember { mutableStateOf(false) }
+  Column(Modifier.fillMaxSize()) {
+    // The tap target, without a ripple: the first change a tap makes is its click's, so the planted delay shows.
+    Box(
+      Modifier.fillMaxWidth().height(160.dp).background(if (on) Color.Black else Color.Gray).clickable(
+        interactionSource = remember { MutableInteractionSource() },
+        indication = null,
+      ) {
+        if (BuildConfig.SLOW) busy(100)
+        on = !on
+      }
+    )
+    LazyColumn(Modifier.fillMaxSize().background(Color.White)) {
+      items(2000) { i -> Row(i) }
+    }
   }
 }
 
