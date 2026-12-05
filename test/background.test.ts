@@ -45,4 +45,5 @@ const snap = (at: number, cpu: number, background: boolean): CpuSnapshot => ({
 test('a background process adds no cores; one promoted out of it counts only its delta', () => {
   expect(coresBetween(snap(1000, 30_000, true), snap(2000, 30_900, true))).toBe(0);
   expect(coresBetween(snap(1000, 30_000, true), snap(2000, 30_500, false))).toBe(0.5);
+  expect(coresBetween(snap(1000, 30_000, false), snap(2000, 30_500, true))).toBe(0.5); // demoted mid-interval: counted
 });

@@ -115,22 +115,25 @@ const SAME_START_MS = 2000;
  * seen in `b` counts whole (from 0 when it started in the window; else its delta is unknown and counting it whole is
  * the cautious reading). One that started and exited between the two is lost, so snapshots must be close together.
  */
-function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number][] {
+function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number, boolean][] {
   return [...b.procs].map(([pid, now]) => {
     const before = a.procs.get(pid);
-    if (before === undefined || Math.abs(before.start - now.start) > SAME_START_MS) return [now, now.cpu];
-    if (now.cpu >= before.cpu) return [now, now.cpu - before.cpu];
+    if (before === undefined || Math.abs(before.start - now.start) > SAME_START_MS)
+      return [now, now.cpu, !!now.background];
+    // Exempt only while background at both reads: a demoted or promoted process counts its delta.
+    const bg = !!now.background && !!before.background;
+    if (now.cpu >= before.cpu) return [now, now.cpu - before.cpu, bg];
     // A counter that went back (macOS sums live and exited threads apart, so a thread exiting between reads dips it)
     // is a new process only when it can be one: started around the window and no more CPU than time since; else 0.
     const fresh = now.start >= a.at - SAME_START_MS && now.cpu <= b.at - now.start;
-    return [now, fresh ? now.cpu : 0];
+    return [now, fresh ? now.cpu : 0, bg];
   });
 }
 
 /** Cores the other processes used between two snapshots (see `used`). */
 export function coresBetween(a: CpuSnapshot, b: CpuSnapshot): number {
   // A background process's delta isn't counted; its baseline stays, so one promoted out of background counts its delta.
-  const ms = used(a, b).reduce((sum, [now, cpu]) => sum + (now.background ? 0 : cpu), 0);
+  const ms = used(a, b).reduce((sum, [, cpu, bg]) => sum + (bg ? 0 : cpu), 0);
   return ms / Math.max(1, b.at - a.at);
 }
 
@@ -150,7 +153,7 @@ export const programOf = (path: string) => path.split('/').pop() ?? '';
 
 /** CPU ms per program between two snapshots, added into `into`. */
 export function addByProgram(a: CpuSnapshot, b: CpuSnapshot, into: Map<string, number>): void {
-  for (const [proc, ms] of used(a, b)) if (ms && !proc.background) into.set(proc.name, (into.get(proc.name) ?? 0) + ms);
+  for (const [proc, ms, bg] of used(a, b)) if (ms && !bg) into.set(proc.name, (into.get(proc.name) ?? 0) + ms);
 }
 
 export function watchOthers(isDevice: (command: string, pid: number) => boolean): { stop(): Promise<Others> } {
