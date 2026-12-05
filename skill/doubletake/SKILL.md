@@ -57,6 +57,8 @@ export default {
 
 Give a launch case `timeline: true`. The platform's lines (`rn.start`, `js.load`, `js.run`, `first.frame`, `splash.removed`, `fully.drawn`; most on Android) and the app's marks become `mark.<name>` metrics, and the gaps between consecutive marks become `phase.<from>-><to>` metrics, compared like any other. Apps mark their start without the SDK by logging `[perf-mark] <name> <Date.now()>` (README: the marks protocol). `doubletake timeline latest` prints each launch, the median waterfall per side and each phase's A/B, and writes an SVG per case. A mark a launch did not write is reported missing, never filled in.
 
+`doubletake open latest` writes one Perfetto trace of an experiment (`timeline.pftrace`, open at ui.perfetto.dev): blocks, runs with every value, marks, phases, taps and per-run CPU; on Android, the runs' own input and frame traces appended on the same clock.
+
 ## Limits
 
 Simulators and emulators run on the Mac: compare builds, never quote absolute times as a phone's. No UI frame metrics on iOS yet (Instruments). Cold starts are process-cold, not disk-cold.

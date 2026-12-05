@@ -1,0 +1,243 @@
+import { readFile } from 'node:fs/promises';
+import type { Experiment } from './store.ts';
+import { isRecord } from './util.ts';
+
+// One Perfetto trace of an experiment: a track per block with its runs, marks, phases, taps and per-thread CPU,
+// written as hand-encoded protobuf (TrackDescriptor and TrackEvent packets), plus each Android input trace the
+// runs kept, appended as is. Times are the device's wall clock (CLOCK_REALTIME), which the Android traces'
+// clock snapshots map onto their own clocks, so both line up.
+
+const REALTIME = 1;
+const BOOTTIME = 6;
+const SEQUENCE = 0x7d7d;
+const SLICE_BEGIN = 1;
+const SLICE_END = 2;
+const INSTANT = 3;
+const COUNTER = 4;
+
+// BigInt: nanoseconds since the epoch pass 2^53.
+const varint = (n: number | bigint): number[] => {
+  const out: number[] = [];
+  let v = typeof n === 'bigint' ? n : BigInt(Math.max(0, Math.round(n)));
+  while (v >= 128n) {
+    out.push(Number(v % 128n) | 128);
+    v /= 128n;
+  }
+  out.push(Number(v));
+  return out;
+};
+/** Ms to ns, exact to the microsecond. */
+const ns = (ms: number) => BigInt(Math.round(ms * 1000)) * 1000n;
+const int = (field: number, v: number | bigint) => [...varint(field * 8), ...varint(v)];
+const bytes = (field: number, body: readonly number[]) => [...varint(field * 8 + 2), ...varint(body.length), ...body];
+const text = (field: number, s: string) => bytes(field, [...Buffer.from(s)]);
+const double = (field: number, v: number) => {
+  const b = Buffer.alloc(8);
+  b.writeDoubleLE(v);
+  return [...varint(field * 8 + 1), ...b];
+};
+
+/** One annotation on a slice: a number or a string. */
+const annotation = (name: string, v: number | string) =>
+  bytes(4, [...text(10, name), ...(typeof v === 'number' ? double(5, v) : text(6, v))]);
+
+type Args = Record<string, number | string>;
+
+class Writer {
+  readonly out: number[] = [];
+  private next = 1;
+
+  private packet(body: number[]) {
+    this.out.push(...bytes(1, [...int(10, SEQUENCE), ...body]));
+  }
+
+  track(name: string, parent?: number, counter?: true): number {
+    const uuid = this.next++;
+    this.packet(
+      bytes(60, [
+        ...int(1, uuid),
+        ...text(2, name),
+        ...(parent ? int(5, parent) : []),
+        ...(counter ? bytes(8, []) : []),
+      ]),
+    );
+    return uuid;
+  }
+
+  private event(ms: number, body: number[]) {
+    this.packet([...int(8, ns(ms)), ...int(58, REALTIME), ...bytes(11, body)]);
+  }
+
+  slice(track: number, name: string, from: number, to: number, args: Args = {}) {
+    const notes = Object.entries(args).flatMap(([k, v]) => annotation(k, v));
+    this.event(from, [...int(9, SLICE_BEGIN), ...int(11, track), ...text(23, name), ...notes]);
+    this.event(Math.max(from, to), [...int(9, SLICE_END), ...int(11, track)]);
+  }
+
+  instant(track: number, name: string, at: number) {
+    this.event(at, [...int(9, INSTANT), ...int(11, track), ...text(23, name)]);
+  }
+
+  counter(track: number, at: number, value: number) {
+    this.event(at, [...int(9, COUNTER), ...int(11, track), ...double(44, value)]);
+  }
+
+  /** A snapshot that makes the wall clock the trace's clock, when no device trace brings its own. */
+  clockSnapshot(ms: number) {
+    const clock = (id: number) => bytes(1, [...int(1, id), ...int(2, ns(ms))]);
+    this.out.push(...bytes(1, [...int(10, SEQUENCE), ...bytes(6, [...clock(REALTIME), ...clock(BOOTTIME)])]));
+  }
+}
+
+type Run = {
+  case: string;
+  block: string;
+  role: string;
+  run: number;
+  warmup: boolean;
+  values: Record<string, number>;
+  window?: { from: number; to: number };
+  offset?: number;
+  taps?: { at: number; first: number; settle?: number }[];
+  trace?: string;
+};
+type Block = { case: string; block: string; role: string; started?: number; ended?: number; others: Args };
+
+function lines(source: string): Record<string, unknown>[] {
+  return source
+    .split('\n')
+    .filter((l) => l.trim())
+    .map((l): unknown => JSON.parse(l))
+    .filter(isRecord);
+}
+
+const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const str = (v: unknown) => (typeof v === 'string' ? v : '');
+
+/** The runs of runs.ndjson that carry their window (experiments from before the timeline do not). */
+export function parseRuns(source: string): Run[] {
+  return lines(source).flatMap((r): Run[] => {
+    const window = isRecord(r.window) ? { from: num(r.window.from), to: num(r.window.to) } : undefined;
+    if (window?.from === undefined || window.to === undefined) return [];
+    const values = Object.fromEntries(
+      Object.entries(isRecord(r.values) ? r.values : {}).flatMap(([k, v]) => {
+        const n = num(v);
+        return n === undefined ? [] : [[k, n]];
+      }),
+    );
+    const taps = (Array.isArray(r.taps) ? r.taps : []).filter(isRecord).flatMap((t) => {
+      const [at, first] = [num(t.at), num(t.first)];
+      return at === undefined || first === undefined ? [] : [{ at, first, settle: num(t.settle) }];
+    });
+    return [
+      {
+        case: str(r.case),
+        block: str(r.block),
+        role: str(r.role),
+        run: num(r.run) ?? 0,
+        warmup: r.warmup === true,
+        values,
+        window: { from: window.from, to: window.to },
+        offset: num(r.offset),
+        taps,
+        trace: typeof r.trace === 'string' ? r.trace : undefined,
+      },
+    ];
+  });
+}
+
+const CPU = ['cpu.js', 'cpu.ui', 'cpu.gc', 'cpu.render', 'cpu.time'];
+
+/**
+ * The trace's bytes: per block (case, tag, side) a track with the block's span, its runs (every measured value
+ * as an argument), marks, the phases between them, each tap from touch-down to its first change and to settle,
+ * and CPU over each run as a share of one core. `traces` are the Android input traces' bytes, appended.
+ */
+export function timelineTrace(
+  e: Pick<Experiment, 'id' | 'device' | 'variants'>,
+  runs: readonly Run[],
+  blocks: readonly Block[],
+  traces: Uint8Array[],
+) {
+  const offsets = new Map(runs.map((r) => [`${r.case}\u0000${r.block}\u0000${r.role}`, r.offset ?? 0]));
+  const label = (role: string) => e.variants.find((v) => v.role === role)?.label ?? role;
+  const w = new Writer();
+  const first = Math.min(...runs.map((r) => r.window?.from ?? Number.POSITIVE_INFINITY));
+  if (!traces.length && Number.isFinite(first)) w.clockSnapshot(first + (runs[0]?.offset ?? 0));
+  const root = w.track(`doubletake ${e.id} · ${e.device.name}`);
+  const keys = [...new Set(runs.map((r) => `${r.case}\u0000${r.block}\u0000${r.role}`))];
+  for (const key of keys) {
+    const [name = '', tag = '', role = ''] = key.split('\u0000');
+    const offset = offsets.get(key) ?? 0;
+    const at = (host: number) => host + offset;
+    const track = w.track(`${name} · ${tag} · ${label(role)}`, root);
+    const block = blocks.find((b) => b.case === name && b.block === tag && b.role === role);
+    if (block?.started !== undefined && block.ended !== undefined) {
+      w.slice(w.track('block', track), `${tag} ${label(role)}`, at(block.started), at(block.ended), block.others);
+    }
+    const mine = runs.filter((r) => `${r.case}\u0000${r.block}\u0000${r.role}` === key);
+    const runTrack = w.track('runs', track);
+    const markTrack = w.track('marks', track);
+    const phaseTrack = w.track('phases', track);
+    const tapTrack = w.track('taps', track);
+    const settleTrack = w.track('settle', track);
+    const cpuTracks = new Map<string, number>();
+    for (const r of mine) {
+      const { from, to } = r.window ?? { from: 0, to: 0 };
+      w.slice(runTrack, `run ${r.run}${r.warmup ? ' (warm-up)' : ''}`, at(from), at(to), r.values);
+      const marks = Object.entries(r.values)
+        .filter(([m]) => m.startsWith('mark.'))
+        .map(([m, v]) => [m.slice('mark.'.length), at(from + v)] as const)
+        .toSorted((a, b) => a[1] - b[1]);
+      for (const [m, t] of marks) w.instant(markTrack, m, t);
+      for (let i = 1; i < marks.length; i++) {
+        const [a, ta] = marks[i - 1] ?? ['', 0];
+        const [b, tb] = marks[i] ?? ['', 0];
+        w.slice(phaseTrack, `${a}→${b}`, ta, tb);
+      }
+      for (const [k, t] of (r.taps ?? []).entries()) {
+        w.slice(tapTrack, `tap ${k + 1}`, at(t.at), at(t.at + t.first), { 'first change ms': t.first });
+        if (t.settle !== undefined)
+          w.slice(settleTrack, `tap ${k + 1} settles`, at(t.at), at(t.at + t.settle), { 'settle ms': t.settle });
+      }
+      for (const m of CPU) {
+        const v = r.values[m];
+        if (v === undefined || to <= from) continue;
+        const counter = cpuTracks.get(m) ?? w.track(`${m} (% of a core)`, track, true);
+        cpuTracks.set(m, counter);
+        w.counter(counter, at(from), (100 * v) / (to - from));
+        w.counter(counter, at(to), 0);
+      }
+    }
+  }
+  const ours = new Uint8Array(w.out);
+  return Buffer.concat([ours, ...traces]);
+}
+
+/** Reads an experiment folder's runs, blocks and kept traces, and builds its trace. */
+export async function openExperiment(dir: string, e: Experiment) {
+  const read = (file: string) => readFile(`${dir}/${file}`, 'utf8').catch(() => '');
+  const runs = parseRuns(await read('runs.ndjson'));
+  if (!runs.length)
+    throw new Error(`${e.id} has no run with its window (experiments from before \`open\` do not record one)`);
+  const blocks = lines(await read('blocks.ndjson')).map((b): Block => ({
+    case: str(b.case),
+    block: str(b.block),
+    role: str(b.role),
+    started: num(b.started),
+    ended: num(b.ended),
+    others: Object.fromEntries(
+      Object.entries(b).flatMap(([k, v]) => {
+        const n = num(v);
+        return k.startsWith('others_') && n !== undefined ? [[k, n]] : [];
+      }),
+    ),
+  }));
+  const files = [...new Set(runs.flatMap((r) => (r.trace ? [r.trace] : [])))];
+  const traces: Uint8Array[] = [];
+  for (const f of files) {
+    const t = await readFile(f).catch(() => undefined);
+    if (t) traces.push(t);
+  }
+  return { trace: timelineTrace(e, runs, blocks, traces), runs: runs.length, traces: traces.length };
+}

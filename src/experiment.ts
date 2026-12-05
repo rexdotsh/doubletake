@@ -10,6 +10,7 @@ import { openProbe } from './adapter.ts';
 import { PROBE_METRICS, type ProbeDetail, typical } from './probe.ts';
 import { addByProgram, coresBetween, type Others, snapshot, summarize, watchOthers } from './host.ts';
 import { type ProfileSettings, profileCase } from './profile/session.ts';
+import { INTERACTION_METRICS } from './interaction.ts';
 import { RecorderStuck, type RunResult, filmed, runOnce } from './run.ts';
 import { type Comparison, LOOKS, MIN_PAIRS, POCOCK_LEVEL, compare, median } from './stats.ts';
 import { type Experiment, type Series, type Variant, lockDevice, saveExperiment } from './store.ts';
@@ -119,10 +120,11 @@ const round2 = (x: number) => Math.round(x * 100) / 100;
  */
 async function watched<T>(o: Pick<BenchOptions, 'device' | 'dir'>, at: object, measure: () => Promise<T>) {
   const watch = watchOthers(isDevice(o));
+  const started = Date.now();
   const save = (others: Others, failed: boolean) =>
     appendFile(
       join(o.dir, 'blocks.ndjson'),
-      `${JSON.stringify({ ...at, ...(failed && { failed }), others_mean_cores: round2(others.mean), others_busiest_5s_cores: round2(others.busiest), others_top: others.top.map((t) => ({ name: t.name, cores: round2(t.cores) })), others_busiest_top: others.busiestTop.map((t) => ({ name: t.name, cores: round2(t.cores) })), cores: cpus().length })}\n`,
+      `${JSON.stringify({ ...at, started, ended: Date.now(), ...(failed && { failed }), others_mean_cores: round2(others.mean), others_busiest_5s_cores: round2(others.busiest), others_top: others.top.map((t) => ({ name: t.name, cores: round2(t.cores) })), others_busiest_top: others.busiestTop.map((t) => ({ name: t.name, cores: round2(t.cores) })), cores: cpus().length })}\n`,
     );
   const result = await measure().catch(async (error: unknown) => {
     await watch
@@ -170,6 +172,11 @@ async function measureBlock(o: BenchOptions, name: string, c: Case, v: Variant, 
       const clip = tag === 'check' ? `${tag}-${o.cases.indexOf(name)}-${name.replace(/[^\w-]+/g, '_')}` : tag;
       const video = filmed(c, o.device) ? join(o.dir, 'video', `${clip}-${v.role}-${i}.mp4`) : undefined;
       if (video) await mkdir(dirname(video), { recursive: true });
+      const traced =
+        [c.primary, ...(c.metrics ?? [])].some((m) => INTERACTION_METRICS.includes(m)) &&
+        o.device.traceInput !== undefined;
+      const trace = traced ? join(o.dir, 'traces', `${clip}-${v.role}-${i}.pftrace`) : undefined;
+      if (trace) await mkdir(dirname(trace), { recursive: true });
       const result = await runOnce({
         device: o.device,
         appId: v.appId,
@@ -179,6 +186,7 @@ async function measureBlock(o: BenchOptions, name: string, c: Case, v: Variant, 
         offset,
         dir: dirname(o.file),
         video,
+        trace,
         probe,
       });
       await appendFile(

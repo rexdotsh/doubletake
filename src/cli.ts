@@ -18,6 +18,7 @@ import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
 import { type Experiment, type Variant, experimentDir, loadExperiment, newId } from './store.ts';
 import { ffmpegPath } from './visual.ts';
+import { openExperiment } from './open.ts';
 import { readLaunches, timelineSvg, timelineText, timelines } from './timeline-report.ts';
 
 const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps on simulators and emulators
@@ -25,6 +26,7 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   doubletake bench <file> --base <app> --head <app>   paired runs of two builds, a verdict per case
   doubletake check <file> --head <app>                each case once: does it work, what does it read?
   doubletake report [exp|latest] [--format text|md|json] [--comment <pr> [--repo owner/name]]
+  doubletake open [exp|latest] [--out file]           one Perfetto trace of the experiment (ui.perfetto.dev)
   doubletake timeline [exp|latest] [--case name] [--format text|json] [--out dir]
                                                       launch timelines: marks per launch, median waterfalls, SVGs
   doubletake bundle <js> <map> [<base js> <base map>] what a Metro bundle ships, by package; with a base, the change
@@ -394,6 +396,16 @@ async function timeline(ref: string | undefined, flags: Flags): Promise<void> {
   out(`${all.map((t) => timelineText(t, experiment.device.platform)).join('\n\n')}\n\nSVG: ${files.join(', ')}`);
 }
 
+async function openTrace(ref: string | undefined, flags: Flags): Promise<void> {
+  const { dir, experiment } = await loadExperiment(ref ?? 'latest');
+  const { trace, runs, traces } = await openExperiment(dir, experiment);
+  const file = flags.out ? resolve(flags.out) : join(dir, 'timeline.pftrace');
+  await writeFile(file, trace);
+  out(
+    `${file}: ${runs} runs${traces ? `, ${traces} Android input trace${traces === 1 ? '' : 's'}` : ''} · open it at https://ui.perfetto.dev`,
+  );
+}
+
 async function bundle(files: (string | undefined)[]): Promise<void> {
   const [headJs, headMap, baseJs, baseMap] = files;
   if (!headJs || !headMap || (baseJs && !baseMap))
@@ -440,6 +452,7 @@ async function main(): Promise<void> {
   if (command === 'bench' || command === 'check') return measure(command, arg, flags);
   if (command === 'report') return report(arg, flags);
   if (command === 'timeline') return timeline(arg, flags);
+  if (command === 'open') return openTrace(arg, flags);
   if (command === 'status') return status();
   if (command === 'mcp') return serve();
   if (command === 'bundle') return bundle([arg, ...rest]);
