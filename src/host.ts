@@ -90,9 +90,12 @@ const SAME_START_MS = 2000;
 function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number][] {
   return [...b.procs].map(([pid, now]) => {
     const before = a.procs.get(pid);
-    // A counter that went back is another process that started within the tolerance (a reused pid).
-    const same = before !== undefined && Math.abs(before.start - now.start) <= SAME_START_MS && now.cpu >= before.cpu;
-    return [now, Math.max(0, now.cpu - (same ? before.cpu : 0))];
+    if (before === undefined || Math.abs(before.start - now.start) > SAME_START_MS) return [now, now.cpu];
+    if (now.cpu >= before.cpu) return [now, now.cpu - before.cpu];
+    // A counter that went back (macOS sums live and exited threads apart, so a thread exiting between reads dips it)
+    // is a new process only when it can be one: started around the window and no more CPU than time since; else 0.
+    const fresh = now.start >= a.at - SAME_START_MS && now.cpu <= b.at - now.start;
+    return [now, fresh ? now.cpu : 0];
   });
 }
 

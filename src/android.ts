@@ -444,9 +444,7 @@ function device(
       const { totalTime, activity } = parseAmStart(out);
       // A filmed launch takes its process from Activity Manager's one record of the launched activity (system_server's
       // state, no call into the app); the others, and a filmed one without that record, from the package's process.
-      const records = origin
-        ? await shell(`dumpsys activity activities | grep -E 'Hist +#|app=ProcessRecord' || true`)
-        : '';
+      const records = origin ? await shell('dumpsys activity activities') : '';
       const holder = activity === undefined ? undefined : activityProcess(records, activity);
       const pid = holder?.pid ?? Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
       // A filmed launch without one record of its activity and no default process has nothing to time from: the case,
@@ -471,10 +469,10 @@ function device(
       };
       if (!origin) return launched;
       // Every process of the activity's uid (Activity Manager's records again), and the start of its process.
-      const [processes, hz = '', stat = ''] = (
-        await shell(
-          `dumpsys activity processes | grep -F '*APP* UID'; echo @@; getconf CLK_TCK; echo @@; cat /proc/${pid}/stat 2>/dev/null || true`,
-        )
+      // dumpsys on its own, so its failure stops the launch instead of reading as no processes.
+      const processes = await shell('dumpsys activity processes');
+      const [hz = '', stat = ''] = (
+        await shell(`getconf CLK_TCK; echo @@; cat /proc/${pid}/stat 2>/dev/null || true`)
       ).split('@@\n');
       const uptimes = [...out.matchAll(/^\s*(\d+\.\d+)\s+\d+\.\d+\s*$/gm)].map((m) => Number(m[1]) * 1000);
       return {
@@ -485,7 +483,7 @@ function device(
           hz: Number(hz.trim()),
           window: { from: uptimes[0], to: uptimes.at(-1) },
           activity: holder,
-          processes: holder ? uidProcesses(processes ?? '', holder.uid) : [],
+          processes: holder ? uidProcesses(processes, holder.uid) : [],
         }),
       };
     },

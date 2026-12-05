@@ -102,12 +102,14 @@ test('the refresh period: one supported rate; multi-rate and adaptive displays r
   expect(refreshPeriod('no displays', 36)).toMatch(/lists no refresh rates/);
 });
 
-// `dumpsys activity activities` and `dumpsys activity processes` lines from an API 36 emulator (names shortened).
+// Lines of the whole `dumpsys activity activities` and `processes` output on an API 36 emulator (names shortened).
 const RECORDS = [
+  '    topResumedActivity=ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
   '    * Hist  #0: ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
   '      app=ProcessRecord{1d2aee6 10041:dev.example.app/u0a214}',
   '    * Hist  #0: ActivityRecord{89164872 u0 dev.example.other/.MainActivity t324}',
   '      app=ProcessRecord{9a1b2c3 9000:dev.example.other/u0a200}',
+  '  ResumedActivity: ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
 ].join('\n');
 
 test("the launched activity's process from Activity Manager's records, only when exactly one", () => {
