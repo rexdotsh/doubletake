@@ -6,8 +6,9 @@ import { join } from 'node:path';
 import { parseUiDump } from '../src/android.ts';
 import { checkAppId } from '../src/device.ts';
 import { detach, jobId, progress } from '../src/jobs.ts';
-import { toolResult } from '../src/mcp.ts';
+import { TOOLS, toolResult } from '../src/mcp.ts';
 import { queryRuns } from '../src/query.ts';
+import { claimExperiment, reserveExperiment } from '../src/store.ts';
 
 test('uiautomator dump: class, text or content-desc, resource id, pixel bounds and nesting', () => {
   const xml = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">
@@ -137,4 +138,27 @@ test('a tool result: stdout JSON as structuredContent, even beside stderr on a r
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('an experiment id is claimed once, atomically, by whichever run gets there first; a reservation by its token only', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'doubletake-claim-'));
+  process.env.DOUBLETAKE_HOME = home;
+  try {
+    const racers = await Promise.allSettled(Array.from({ length: 8 }, () => claimExperiment('exp_race')));
+    expect(racers.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const token = await reserveExperiment('exp_job');
+    expect(claimExperiment('exp_job')).rejects.toThrow('exists already');
+    expect(claimExperiment('exp_job', 'not-the-token')).rejects.toThrow('exists already');
+    const consumers = await Promise.allSettled([claimExperiment('exp_job', token), claimExperiment('exp_job', token)]);
+    expect(consumers.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(claimExperiment('exp_job', token)).rejects.toThrow('exists already');
+  } finally {
+    delete process.env.DOUBLETAKE_HOME;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('MCP tools that write files take no output path: the server owns where they go', () => {
+  for (const name of ['look', 'open', 'timeline'])
+    expect(Object.keys(TOOLS.find((t) => t.name === name)?.flags ?? {})).not.toContain('out');
 });

@@ -1,4 +1,4 @@
-import { mkdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { cpus, totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -16,9 +16,9 @@ import type { Platform } from './metrics.ts';
 import { type Host, runRemote, sendArtifact } from './remote.ts';
 import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
-import { type Experiment, type Variant, experimentDir, home, loadExperiment, newId } from './store.ts';
+import { type Experiment, type Variant, claimExperiment, home, loadExperiment, newId } from './store.ts';
 import { ffmpegPath } from './visual.ts';
-import { detach, jobId, progress } from './jobs.ts';
+import { CLAIM_ENV, detach, jobId, progress } from './jobs.ts';
 import { openExperiment } from './open.ts';
 import { query } from './query.ts';
 import { readLaunches, timelineSvg, timelineText, timelines } from './timeline-report.ts';
@@ -203,12 +203,6 @@ async function variant(
   };
 }
 
-const exists = (path: string) =>
-  stat(path).then(
-    () => true,
-    () => false,
-  );
-
 function selectCases(bench: Bench, wanted: string[] | undefined): string[] {
   const all = Object.keys(bench.cases);
   for (const name of wanted ?? [])
@@ -300,7 +294,9 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     await detach([...args, '--id', id, ...(flags.json ? [] : ['--json'])], id);
     return out(flags.json ? JSON.stringify({ id, state: 'running' }) : `${id}: running · doubletake progress ${id}`);
   }
-  if (flags.host) return remote(command, file, flags.host, flags);
+  const id = flags.id ?? newId('exp');
+  const dir = await claimExperiment(id, process.env[CLAIM_ENV]);
+  if (flags.host) return remote(command, file, flags.host, { ...flags, id });
   const loaded = await loadBench(file);
   const cases = selectCases(loaded, flags.case);
   const platform = platformOf(flags, [flags.base, flags.head]);
@@ -314,11 +310,6 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     base: await symbolFiles(base.artifact, flags['base-map'], flags['base-mapping']),
     head: await symbolFiles(head.artifact, flags['head-map'], flags['head-mapping']),
   };
-  const id = flags.id ?? newId('exp');
-  const dir = experimentDir(id);
-  // A detached job reserved its id; anyone else reusing one would write into another experiment.
-  if (flags.id !== undefined && (await exists(dir)))
-    throw new Error(`experiment ${flags.id} exists already: pick another --id`);
   if (flags['side-by-side'] && command === 'bench' && base.appId === head.appId && base.artifact && head.artifact) {
     // Both sides get the same treatment: a copy under a new id, its own container, the same signing.
     if (!device.clone) throw new Error('--side-by-side needs a clone of the build under another id: iOS only');

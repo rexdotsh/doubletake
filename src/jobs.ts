@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { run } from './sh.ts';
-import { experimentDir, home } from './store.ts';
+import { experimentDir, home, reserveExperiment } from './store.ts';
 import { isRecord } from './util.ts';
 
 // A bench or check left running in the background (`--detach`): a shell runs the CLI with its output in
@@ -18,17 +18,17 @@ export function jobId(id: string): string {
   return id;
 }
 
-/** Starts `doubletake <args>` in the background under `id`, which must be new: its files are created exclusively. */
+/**
+ * Starts `doubletake <args>` in the background under `id`, which must be new: the experiment id is reserved
+ * atomically for the worker, which consumes the reservation, and the job's files are created exclusively.
+ */
 export async function detach(args: readonly string[], id: string): Promise<void> {
   jobId(id);
   await mkdir(dir(), { recursive: true });
   const base = join(dir(), id);
-  const taken = await stat(experimentDir(id)).then(
-    () => true,
-    () => false,
-  );
-  if (taken) throw new Error(`experiment ${id} exists already: pick another --id`);
-  await writeFile(`${base}.json`, '', { flag: 'wx' }).catch(() => {
+  const token = await reserveExperiment(id);
+  await writeFile(`${base}.json`, '', { flag: 'wx' }).catch(async () => {
+    await rm(experimentDir(id), { recursive: true, force: true });
     throw new Error(`job ${id} exists already: pick another --id`);
   });
   const child = spawn(
@@ -41,7 +41,7 @@ export async function detach(args: readonly string[], id: string): Promise<void>
       process.argv[1] ?? '',
       ...args,
     ],
-    { detached: true, stdio: 'ignore' },
+    { detached: true, stdio: 'ignore', env: { ...process.env, [CLAIM_ENV]: token } },
   );
   child.unref();
   await writeFile(
@@ -49,6 +49,9 @@ export async function detach(args: readonly string[], id: string): Promise<void>
     `${JSON.stringify({ id, pid: child.pid, args, started: new Date().toISOString() })}\n`,
   );
 }
+
+/** Where a detached worker finds its parent's reservation token. */
+export const CLAIM_ENV = 'DOUBLETAKE_CLAIM';
 
 /** Exit codes of a run that finished: 0 done, 4 refused, 5 not every primary decided, 6 a regression. */
 const FINISHED = new Set([0, 4, 5, 6]);

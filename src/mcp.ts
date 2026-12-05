@@ -21,7 +21,7 @@ type Tool = {
   fixed?: string[];
 };
 
-const TOOLS: Tool[] = [
+export const TOOLS: Tool[] = [
   {
     name: 'status',
     description: 'What this machine can measure: simulators, emulators, ffmpeg, axe, maestro.',
@@ -89,7 +89,7 @@ const TOOLS: Tool[] = [
     description:
       'Write one Perfetto trace of an experiment (blocks, runs, marks, phases, taps, CPU; Android device traces) for ui.perfetto.dev.',
     positional: 'experiment',
-    flags: { out: 'the trace file' },
+    flags: {},
   },
   {
     name: 'report',
@@ -102,7 +102,7 @@ const TOOLS: Tool[] = [
     description:
       "An experiment's launch timelines: each launch's marks, the median waterfall per side, each phase's A/B, and an SVG per case.",
     positional: 'experiment',
-    flags: { case: 'only this case', format: 'text or json', out: 'folder for the SVGs' },
+    flags: { case: 'only this case', format: 'text or json' },
   },
 ];
 
@@ -166,7 +166,8 @@ async function call(
   args.push(...(tool.fixed ?? []));
   if ((name === 'check' || name === 'bench') && server.host)
     args.push('--host', server.host, ...(server.init ? ['--host-init', server.init] : []));
-  // look's screenshot goes where the server says, and only that file comes back as an image.
+  // Output paths are the server's: look's screenshot (the only file returned as an image); open and timeline
+  // write into the experiment.
   const image = name === 'look' ? join(home(), 'look', `mcp-${randomBytes(6).toString('hex')}.png`) : undefined;
   if (image) args.push('--out', image);
   const { code, out, err } = name === 'check' ? await serialized(() => cli(args)) : await cli(args);
