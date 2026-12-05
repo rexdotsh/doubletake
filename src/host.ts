@@ -90,7 +90,8 @@ const SAME_START_MS = 2000;
 function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number][] {
   return [...b.procs].map(([pid, now]) => {
     const before = a.procs.get(pid);
-    const same = before !== undefined && Math.abs(before.start - now.start) <= SAME_START_MS;
+    // A counter that went back is another process that started within the tolerance (a reused pid).
+    const same = before !== undefined && Math.abs(before.start - now.start) <= SAME_START_MS && now.cpu >= before.cpu;
     return [now, Math.max(0, now.cpu - (same ? before.cpu : 0))];
   });
 }

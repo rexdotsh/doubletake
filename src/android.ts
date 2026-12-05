@@ -444,7 +444,9 @@ function device(
       const { totalTime, activity } = parseAmStart(out);
       // A filmed launch takes its process from Activity Manager's one record of the launched activity (system_server's
       // state, no call into the app); the others, and a filmed one without that record, from the package's process.
-      const records = origin ? await shell(`dumpsys activity activities | grep -E 'Hist +#|app=ProcessRecord'`) : '';
+      const records = origin
+        ? await shell(`dumpsys activity activities | grep -E 'Hist +#|app=ProcessRecord' || true`)
+        : '';
       const holder = activity === undefined ? undefined : activityProcess(records, activity);
       const pid = holder?.pid ?? Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
       // A filmed launch without one record of its activity and no default process has nothing to time from: the case,

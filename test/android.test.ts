@@ -113,6 +113,8 @@ const RECORDS = [
 test("the launched activity's process from Activity Manager's records, only when exactly one", () => {
   expect(activityProcess(RECORDS, 'dev.example.app/.MainActivity')).toEqual({ pid: 10041, uid: 10214 });
   expect(activityProcess(RECORDS, 'dev.example.app/.Other')).toBeUndefined();
+  // An empty dump (grep matched nothing): no record, so the launch's origin is refused, never thrown.
+  expect(activityProcess('', 'dev.example.app/.MainActivity')).toBeUndefined();
   const twice = `${RECORDS}\n    * Hist  #1: ActivityRecord{1 u0 dev.example.app/.MainActivity t326}\n      app=ProcessRecord{2 10050:dev.example.app/u0a214}`;
   expect(activityProcess(twice, 'dev.example.app/.MainActivity')).toBeUndefined();
   // A second record of the component that is detached (no process) still makes it ambiguous.

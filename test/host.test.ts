@@ -66,6 +66,12 @@ test('a short burst shows in the busiest 5 s, not diluted over the block', () =>
   expect(busiest(intervals, 5000)).toBe(8);
 });
 
+test('a counter that went back within the start tolerance is a reused pid: a new process', () => {
+  const a = { at: 0, procs: new Map([[400, at(0, 60_000)]]) };
+  const b = { at: 1000, procs: new Map([[400, at(900, 300)]]) };
+  expect(coresBetween(a, b)).toBe(0.3);
+});
+
 test('a reused pid (another start time) is a new process', () => {
   const a = { at: 0, procs: new Map([[400, at(-60_000, 60_000)]]) };
   const b = { at: 1000, procs: new Map([[400, at(500, 800)]]) };
