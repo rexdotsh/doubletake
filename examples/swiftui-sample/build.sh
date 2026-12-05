@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Builds the SwiftUI sample for the iOS Simulator without an Xcode project: swiftc, an Info.plist, an ad-hoc
-# signature. Usage: build.sh <out dir> [SLOW]   ->  <out dir>/DTNative.app
+# signature. Usage: build.sh <out dir> [SLOW|JANK]   ->  <out dir>/DTNative.app
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${1:?out dir}; flags=()
 [ "${2:-}" = SLOW ] && flags+=(-D SLOW)
+[ "${2:-}" = JANK ] && flags+=(-D JANK)
 app="$out/DTNative.app"
 rm -rf "$app" && mkdir -p "$app"
 sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)

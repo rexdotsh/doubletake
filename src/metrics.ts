@@ -180,6 +180,25 @@ export const METRICS: Record<string, MetricInfo> = {
     source: '`dumpsys gfxinfo`: 90th percentile frame time',
     platforms: ['android'],
   },
+  'frames.hitch.ratio': {
+    unit: 'ms/s',
+    better: 'lower',
+    source:
+      "Apple's hitch time ratio: time frames were shown late (whole display intervals past their deadline) per second of the run. Android: Perfetto FrameTimeline, each app frame's lateness in refresh intervals, from its deadline to the display frame that showed it and that frame's present (API 33+; refused when the trace's coverage or data is incomplete); iOS: the Swift SDK's CADisplayLink, callbacks late against the previous one's target: a main-thread proxy that misses render-server hitches and counts a stall on a static screen",
+    platforms: both,
+  },
+  'frames.dropped': {
+    unit: 'count',
+    better: 'lower',
+    source: 'display intervals that frames were late by, summed (as `frames.hitch.ratio`)',
+    platforms: both,
+  },
+  'frames.hitch.worst': {
+    unit: 'ms',
+    better: 'lower',
+    source: 'the longest single hitch in the run (as `frames.hitch.ratio`)',
+    platforms: both,
+  },
   'js.frames.dropped': {
     unit: 'count',
     better: 'lower',

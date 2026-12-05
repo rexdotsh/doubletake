@@ -7,11 +7,12 @@ export default {
       primary: 'launch.ttfd',
       metrics: ['launch.ttid', 'cpu.time', 'cpu.ui', 'memory.peak'],
     },
+    // A warm-up scroll in setup: the timed one measures steady scrolling, not the first rows' first composition.
     scroll: {
-      setup: ['launch', { wait: 'mark:home' }],
-      run: [{ scroll: 'down', times: 4 }, { sleep: '1s' }],
-      primary: 'frames.janky',
-      metrics: ['frames.p90', 'cpu.time'],
+      setup: ['launch', { wait: 'mark:home' }, { scroll: 'down', times: 2 }, { scroll: 'up', times: 3 }],
+      run: [{ scroll: 'down', times: 10 }, { sleep: '1s' }],
+      primary: 'frames.hitch.ratio',
+      metrics: ['frames.dropped', 'frames.hitch.worst', 'frames.janky', 'frames.p90', 'cpu.time'],
     },
     // 20 taps on the box at the top, each given time to settle before the next.
     tap: {

@@ -1,7 +1,8 @@
 import SwiftUI
 
 // SLOW=1 at build time (`-D SLOW`) makes the "before" app: 300 ms of main-thread work before the first
-// screen, heavier rows, and 100 ms of work in the button's tap before the screen answers it.
+// screen, heavier rows, and 100 ms of work in the button's tap before the screen answers it. JANK=1 (`-D JANK`)
+// plants hitches instead: every tenth row takes 50 ms.
 @main
 struct SampleApp: App {
   init() { Doubletake.start() }
@@ -60,6 +61,9 @@ struct Row: View {
   var body: some View {
     #if SLOW
       let _ = busy(4)
+    #endif
+    #if JANK
+      let _ = index.isMultiple(of: 10) ? busy(50) : ()
     #endif
     Text("Row \(index)").frame(height: 44)
   }

@@ -1,4 +1,5 @@
 // -Pslow=true builds the "before" app: 300 ms of main-thread work before the first screen, heavier rows.
+// -Pjank=true plants hitches instead: every tenth row takes 50 ms to compose.
 plugins {
   id("com.android.application")
   id("org.jetbrains.kotlin.plugin.compose")
@@ -14,6 +15,7 @@ android {
     versionCode = 1
     versionName = "1.0"
     buildConfigField("boolean", "SLOW", (findProperty("slow") == "true").toString())
+    buildConfigField("boolean", "JANK", (findProperty("jank") == "true").toString())
   }
   buildFeatures {
     compose = true

@@ -77,6 +77,7 @@ fun Home() {
 @Composable
 fun Row(index: Int) {
   if (BuildConfig.SLOW) busy(4)
+  if (BuildConfig.JANK && index % 10 == 0) busy(50)
   Box(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 20.dp), contentAlignment = Alignment.CenterStart) {
     Text("Row $index")
   }

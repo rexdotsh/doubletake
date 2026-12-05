@@ -3,6 +3,7 @@ import { caseKind, ms } from './bench.ts';
 import type { Device, Launched, LogTap, Recording } from './device.ts';
 import { Refusal } from './device.ts';
 import { countersIn, marksIn, ofProcess } from './events.ts';
+import { HITCH_METRICS, hitchValues, hitchesIn } from './frames.ts';
 import { type FlowState, launch, runSteps } from './flow.ts';
 import { PROBE_METRICS, type ProbeDetail, type ProbeSession, probeValues } from './probe.ts';
 import { THREAD_METRICS, threadCpu } from './threads.ts';
@@ -110,6 +111,8 @@ export type RunProfile = {
 
 /** Log lines reach the host a few ms after they are written; wait this long after a window before reading it. */
 const DRAIN_MS = 300;
+/** How long after a run the app's display link may take to write its checkpoint before hitches are refused. */
+const CHECKPOINT_MS = 2000;
 const FRAME_METRICS = ['js.frames.dropped', 'js.stall'];
 const NETWORK_METRICS = ['net.requests', 'net.bytes'];
 const UI_FRAME_METRICS = [
@@ -141,7 +144,13 @@ function refuse(refused: Record<string, string>, metrics: readonly string[], why
 }
 
 /** SDK counters for a window; families the app did not turn on are refused, never zero. */
-function addSdk(values: RunValues, refused: Record<string, string>, ctx: RunContext, window: Window): void {
+function addSdk(
+  values: RunValues,
+  refused: Record<string, string>,
+  ctx: RunContext,
+  window: Window,
+  checkpoint = false,
+): void {
   const events = ofProcess(ctx.tap.events, window.pid);
   // The platform's own lines are marks only on a timeline, which also gives the phases between marks.
   const timeline = ctx.case.launch?.timeline === true;
@@ -159,15 +168,30 @@ function addSdk(values: RunValues, refused: Record<string, string>, ctx: RunCont
     else if (m.startsWith('phase.')) refused[m] = phaseRefusal(m, relative);
   }
   const got = countersIn(events, window.from, window.to, window.launched);
+  // Where the device traces frames itself (Android), hitches come from there; launches have none.
+  const sdkHitches = !ctx.device.traceInput && caseKind(ctx.case) !== 'launch';
   if (!got) {
     refuse(
       refused,
-      [...FRAME_METRICS, ...NETWORK_METRICS, 'react.commits', 'react.render'],
+      [...FRAME_METRICS, ...NETWORK_METRICS, 'react.commits', 'react.render', ...(sdkHitches ? HITCH_METRICS : [])],
       'NoSdk: the app wrote no doubletake start line (call start() from the SDK)',
     );
     return;
   }
   const { counters } = got;
+  if (sdkHitches && got.ui && !checkpoint)
+    refuse(
+      refused,
+      HITCH_METRICS,
+      "NoCheckpoint: the app's display link wrote nothing after the run (its main thread still stuck, or an older sdk/swift): a hitch across the end is unknown",
+    );
+  else if (sdkHitches && got.ui) Object.assign(values, hitchValues(counters.hitches, window.to - window.from));
+  else if (sdkHitches)
+    refuse(
+      refused,
+      HITCH_METRICS,
+      "NoSdk: the app reports no UI frames: call Doubletake.start() from sdk/swift (a React Native app too: its JS can't see native frames)",
+    );
   if (got.frames) {
     values['js.frames.dropped'] = counters.dropped;
     values['js.stall'] = counters.stall;
@@ -402,7 +426,7 @@ async function launchRun(
   await sleep(DRAIN_MS);
   await addMemory(values, ctx, launched.pid);
   addSdk(values, refused, ctx, { from: start, to: end, launched: start, pid: launched.pid });
-  refuse(refused, UI_FRAME_METRICS, 'NotForCase: UI frame counts are for run cases');
+  refuse(refused, [...UI_FRAME_METRICS, ...HITCH_METRICS], 'NotForCase: UI frame counts are for run cases');
   if (declares(c, ['memory.growth'])) refused['memory.growth'] = 'NotForCase: memory growth is for run and idle cases';
   return {
     recording,
@@ -436,7 +460,10 @@ async function windowRun(
   // The input trace starts before and stops after the thread reads, so its start-up and its shutdown (a status bar
   // redraw, perfetto writing, a file pull) stay outside every measured span.
   const tapping = declares(c, INTERACTION_METRICS);
-  const trace = tapping ? await traceInput(device, pid, refused) : undefined;
+  const hitching = declares(c, HITCH_METRICS) && device.traceInput !== undefined;
+  const trace = tapping || hitching ? await traceInput(device, pid, refused, tapping, hitching) : undefined;
+  // A trace may run for hitches alone, its taps refused.
+  const tracedTaps = tapping && !INTERACTION_METRICS.some((m) => refused[m]);
   filming.trace = trace;
   const threads = declared(c, THREAD_METRICS);
   const threadsFrom = Date.now();
@@ -471,17 +498,38 @@ async function windowRun(
   const traced = await trace?.stop(ctx.trace);
   filming.trace = undefined;
   let downs: Tap[] = [];
-  const timed = traced
-    ? tapMetrics(
-        () => {
-          const onTrace = (t: number) => t + ctx.offset + traced.realtime;
-          downs = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end));
-          return responses(downs, traced.frames);
-        },
-        values,
-        refused,
-      )?.map((r, k) => Object.assign(r, { at: get(downs, k).at - traced.realtime - ctx.offset }))
-    : undefined;
+  const timed =
+    traced && tracedTaps
+      ? tapMetrics(
+          () => {
+            const onTrace = (t: number) => t + ctx.offset + traced.realtime;
+            downs = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end));
+            return responses(downs, traced.frames);
+          },
+          values,
+          refused,
+        )?.map((r, k) => Object.assign(r, { at: get(downs, k).at - traced.realtime - ctx.offset }))
+      : undefined;
+  if (traced && hitching) {
+    const from = start + ctx.offset + traced.realtime;
+    const to = end + ctx.offset + traced.realtime;
+    const unknown = traced.hitches.filter((h) => h.unverified && h.t >= from && h.t <= to).length;
+    const { started, stopped, last, loss } = traced.coverage;
+    const gap =
+      started === undefined || started > from
+        ? 'TraceStart: the trace does not show FrameTimeline running before the run began'
+        : stopped === undefined || stopped < to || last === undefined || last < to
+          ? "NoFrameTimeline: the trace shows no session stop and actual FrameTimeline event after the run's end, so it may not have seen all of it"
+          : !traced.vsync
+            ? "NoRefresh: the display's refresh period was unknown or changed during the run"
+            : loss
+              ? `TraceLoss: the trace lost data (${loss})`
+              : unknown
+                ? `UnknownPresent: ${unknown} of the app's frames in the run have no known present`
+                : undefined;
+    if (gap) refuse(refused, HITCH_METRICS, gap);
+    else Object.assign(values, hitchValues(hitchesIn(traced.hitches, from, to), end - start));
+  }
   if (probed?.value) {
     const got = probed.value;
     for (const [m, v] of Object.entries(probeValues(got.detail))) if (!got.refused[m]) values[m] = v;
@@ -511,12 +559,23 @@ async function windowRun(
     values['frames.p90'] = frames.p90;
   } else
     refuse(refused, UI_FRAME_METRICS, 'NotOnThisPlatform: no UI frame counts on the iOS Simulator without Instruments');
-  addSdk(values, refused, ctx, {
-    from: start + ctx.offset,
-    to: end + ctx.offset,
-    launched: (state.launched?.t0 ?? 0) + ctx.offset,
-    pid,
-  });
+  // The SDK's hitches need a display-link checkpoint from after the run, so a stall across its end is whole.
+  const checkpoint =
+    declares(c, HITCH_METRICS) &&
+    !device.traceInput &&
+    (await ctx.tap
+      .waitFor((e) => e.kind === 'beat' && (e.pid === undefined || e.pid === pid), end + ctx.offset, CHECKPOINT_MS)
+      .then(
+        () => true,
+        () => false,
+      ));
+  addSdk(
+    values,
+    refused,
+    ctx,
+    { from: start + ctx.offset, to: end + ctx.offset, launched: (state.launched?.t0 ?? 0) + ctx.offset, pid },
+    checkpoint,
+  );
   let taps: Tap[] | undefined;
   if (tapping && !device.traceInput) {
     const touches = ofProcess(ctx.tap.events, pid).flatMap((e) =>
@@ -545,13 +604,23 @@ async function windowRun(
   };
 }
 
-/** Starts the device's input trace, if it has one; a platform that cannot trace refuses the tap metrics. */
-async function traceInput(device: Device, pid: number, refused: Record<string, string>) {
+/** Starts the device's trace, if it has one; a platform that cannot trace refuses the metrics that needed it. */
+async function traceInput(
+  device: Device,
+  pid: number,
+  refused: Record<string, string>,
+  taps: boolean,
+  hitches: boolean,
+) {
   try {
-    return await device.traceInput?.(pid);
+    return await device.traceInput?.(pid, taps);
   } catch (error) {
     if (!(error instanceof Refusal)) throw error;
-    refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
+    const why = `${error.validator}: ${error.message}`;
+    if (taps) refuse(refused, INTERACTION_METRICS, why);
+    // Frames alone may still be traceable where input is not.
+    if (taps && hitches) return traceInput(device, pid, refused, false, true);
+    if (hitches) refuse(refused, HITCH_METRICS, why);
     return undefined;
   }
 }

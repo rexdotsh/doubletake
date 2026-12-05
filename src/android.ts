@@ -6,7 +6,7 @@ import { type Device, type Point, type Recording, Refusal, type Target, isPoint,
 import { parseSdkLine } from './events.ts';
 import { maestroCommands, maestroInline } from './maestro.ts';
 import { frameClock } from './mp4.ts';
-import { INPUT_TRACE_CONFIG, parseInputTrace } from './perfetto.ts';
+import { parseInputTrace, traceConfig } from './perfetto.ts';
 import { run, sleep, stop, stream } from './sh.ts';
 import { parseTaskStats } from './threads.ts';
 import { androidMark, logcatLine } from './timeline.ts';
@@ -263,6 +263,8 @@ function device(
     components.set(pkg, resolved);
     return resolved;
   };
+  // SurfaceFlinger's --latency prints the display's refresh period in ns on its first line.
+  const refreshNs = async () => Number((await shell('dumpsys SurfaceFlinger --latency')).trim().split('\n')[0]) || 0;
   // `wm size` prints the physical size, then an override when one is set: the display draws at the last.
   const screen = async () => {
     const [w, h] = ([...(await shell('wm size')).matchAll(/(\d+)x(\d+)/g)].at(-1)?.slice(1) ?? ['1080', '2400']).map(
@@ -481,19 +483,28 @@ function device(
         await shell(`rm -f ${remote}.png ${remote}.xml`);
       }
     },
-    async traceInput(pid) {
+    async traceInput(pid, taps) {
+      // FrameTimeline came in API 31, but the perfetto CLI's --background-wait (a trace verified running before the
+      // window) only in API 33.
+      if (api < 33)
+        throw new Refusal(
+          'NotOnThisPlatform',
+          `frame presents need Perfetto's FrameTimeline and \`perfetto --background-wait\` (API 33+), not on ${os}`,
+        );
       // API 34 can register the input data source without the config this trace sends (android_input_event_config
       // came later), and not every newer build registers it (some only on userdebug): need 35+ and ask perfetto.
-      traceable ??=
-        api >= MIN_INPUT_TRACE_API &&
-        (await shell('perfetto --query 2>/dev/null | grep -c android.input.inputevent || true')).trim() !== '0';
-      if (!traceable)
+      if (taps)
+        traceable ??=
+          api >= MIN_INPUT_TRACE_API &&
+          (await shell('perfetto --query 2>/dev/null | grep -c android.input.inputevent || true')).trim() !== '0';
+      if (taps && !traceable)
         throw new Refusal(
           'NotOnThisPlatform',
           `tap latency on Android needs Perfetto's input trace (android.input.inputevent), which ${os} does not offer`,
         );
       const remote = `/data/misc/perfetto-traces/doubletake-${Date.now()}.pftrace`;
-      const config = Buffer.from(INPUT_TRACE_CONFIG).toString('base64');
+      const config = Buffer.from(traceConfig(taps)).toString('base64');
+      const before = await refreshNs();
       // --background-wait returns once every data source has started, printing the tracing process's pid.
       const out = await shell(`echo ${config} | base64 -d | perfetto --background-wait --txt -c - -o ${remote}`);
       const tracer = /^\s*(\d+)\s*$/m.exec(out)?.[1];
@@ -511,7 +522,11 @@ function device(
           try {
             const local = keep ?? join(dir, 'input.pftrace');
             await adb('pull', remote, local);
-            return parseInputTrace(await readFile(local), pid);
+            // Lateness counts in the display's refresh period, read at both edges: a mode switch between them leaves
+            // it unknown, and the hitches unverified.
+            const after = await refreshNs();
+            const vsync = before && before === after ? before / 1e6 : undefined;
+            return parseInputTrace(await readFile(local), pid, vsync);
           } finally {
             await shell(`rm -f ${remote}`);
             await rm(dir, { recursive: true, force: true });

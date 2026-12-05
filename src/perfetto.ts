@@ -1,13 +1,13 @@
+import type { Late } from './frames.ts';
 import type { Change } from './interaction.ts';
 
 // Just enough of a Perfetto trace for tap latency: touch-downs from Android's input trace (API 35+) and an app's
 // frames from SurfaceFlinger's FrameTimeline, read without trace_processor. Field numbers are from Perfetto's
 // protos (trace_packet, clock_snapshot, frameworks_native_trace_packet, winscope android_input_event).
 
-/** The trace config: input events and frame timelines, nothing else. */
-export const INPUT_TRACE_CONFIG = `buffers { size_kb: 16384 fill_policy: DISCARD }
-data_sources { config { name: "android.input.inputevent" android_input_event_config { mode: TRACE_MODE_TRACE_ALL } } }
-data_sources { config { name: "android.surfaceflinger.frametimeline" } }
+/** The trace config: frame timelines, and input events for taps, nothing else. */
+export const traceConfig = (taps: boolean) => `buffers { size_kb: 16384 fill_policy: DISCARD }
+${taps ? 'data_sources { config { name: "android.input.inputevent" android_input_event_config { mode: TRACE_MODE_TRACE_ALL } } }\n' : ''}data_sources { config { name: "android.surfaceflinger.frametimeline" } }
 duration_ms: 600000
 `;
 
@@ -69,13 +69,24 @@ const BOOTTIME = 6;
 const ACTION_DOWN = 0;
 const SOURCE_TOUCHSCREEN = 0x1002;
 const PRESENT_DROPPED = 4;
+const FINAL_FLUSH_FAILED = 2;
 const PRESENT_UNKNOWN = 5;
 
 /**
  * What a trace says about taps and one app's frames, in ms of CLOCK_MONOTONIC (input events' own clock).
  * `realtime`: CLOCK_MONOTONIC minus the device's wall clock, ms, to place a host-timed moment on the trace.
+ * `hitches`: the app's late frames, due at their deadline, in the display's refresh period `vsync` (ms). `coverage`:
+ * when every data source had started and the session stopped, the last actual (not expected) FrameTimeline event,
+ * and any data the session lost, to tell a window the trace saw from one it did not.
  */
-export type InputTrace = { downs: number[]; frames: Change[]; realtime: number };
+export type InputTrace = {
+  downs: number[];
+  frames: Change[];
+  realtime: number;
+  hitches: Late[];
+  vsync?: number;
+  coverage: { started?: number; stopped?: number; last?: number; loss?: string };
+};
 
 /**
  * Reads touch-downs (every touchscreen ACTION_DOWN, in order) and the frames of process `pid`, each from its
@@ -84,7 +95,7 @@ export type InputTrace = { downs: number[]; frames: Change[]; realtime: number }
  * writes its own CPU time) or whose display frame is missing is kept as `unverified`, so a tap it could have
  * answered is refused rather than timed from a later frame.
  */
-export function parseInputTrace(trace: Uint8Array, pid: number): InputTrace {
+export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number): InputTrace {
   const packets = [...fields(trace)].filter((f) => f.n === 1 && f.bytes).map((f) => message(f.bytes ?? trace));
   // Packet timestamps are in their sequence's default clock (BOOTTIME unless set): map them to MONOTONIC.
   const clocks = new Map<number, number>();
@@ -112,16 +123,31 @@ export function parseInputTrace(trace: Uint8Array, pid: number): InputTrace {
     return (ts - at + mono) / 1e6;
   };
   const downs: number[] = [];
-  // Open frames by cookie: an app's surface frames (start, display frame token) and every display frame (token).
+  // Open frames by cookie: an app's surface frames (start, display frame token, own token), its expected surface
+  // frames (own token) and every actual and expected display frame (token).
+  type Surface = { begun: number; token: number; unknown: boolean; surface?: number };
   const open = new Map<
     number,
-    { begun: number; token: number; unknown: boolean } | { display: number; unknown: boolean }
+    | Surface
+    | { display: number; unknown: boolean }
+    | { expected: number; begun: number }
+    | { slot: number; begun: number }
   >();
-  const surfaces: { begun: number; token: number; unknown: boolean }[] = [];
+  const surfaces: Surface[] = [];
   const presents = new Map<number, { t: number; unknown: boolean }>();
   const dropped = new Set<number>();
+  const deadlines = new Map<number, { begun: number; end: number }>();
+  const slots = new Map<number, { begun: number; end: number }>();
+  const coverage: InputTrace['coverage'] = {};
+  const sequences = new Set<number>();
   for (const p of packets) {
     const sequence = one(p, 10)?.v ?? 0;
+    // A writer flags the first packet of every sequence as after a drop; any later flag is real loss.
+    if (sequences.has(sequence) && (one(p, 42)?.v ?? 0) !== 0)
+      coverage.loss ??= `a packet dropped on sequence ${sequence}`;
+    sequences.add(sequence);
+    const stats = one(p, 35)?.bytes;
+    if (stats) coverage.loss ??= traceLoss(message(stats));
     const packetDefaults = one(p, 59)?.bytes;
     if (packetDefaults) defaults.set(sequence, one(message(packetDefaults), 58)?.v ?? primary);
     const ts = one(p, 8)?.v;
@@ -143,18 +169,40 @@ export function parseInputTrace(trace: Uint8Array, pid: number): InputTrace {
     }
     if (ts === undefined) continue;
     const t = toMs(ts, clock);
+    const service = one(p, 69)?.bytes;
+    if (service) {
+      const s = message(service);
+      if (one(s, 1)?.v) coverage.started = t;
+      if (one(s, 5)?.v) coverage.stopped = t;
+    }
     const timeline = one(p, 76)?.bytes;
     if (!timeline) continue;
+    // Expected frames carry predicted times, possibly ahead of the trace's end: only actual events show coverage.
+    const seen = () => (coverage.last = Math.max(coverage.last ?? t, t));
     const event = message(timeline);
     const surface = one(event, 4)?.bytes;
     if (surface) {
       const a = message(surface);
       const [cookie, token, present] = [one(a, 1)?.v, one(a, 3)?.v, one(a, 6)?.v];
       if (one(a, 4)?.v === pid && present !== PRESENT_DROPPED && cookie !== undefined && token !== undefined)
-        open.set(cookie, { begun: t, token, unknown: present === PRESENT_UNKNOWN });
+        open.set(cookie, { begun: t, token, unknown: present === PRESENT_UNKNOWN, surface: one(a, 2)?.v });
+    }
+    const expected = one(event, 3)?.bytes;
+    if (expected) {
+      const x = message(expected);
+      const [cookie, token] = [one(x, 1)?.v, one(x, 2)?.v];
+      if (one(x, 4)?.v === pid && cookie !== undefined && token !== undefined)
+        open.set(cookie, { expected: token, begun: t });
+    }
+    const slot = one(event, 1)?.bytes;
+    if (slot) {
+      const x = message(slot);
+      const [cookie, token] = [one(x, 1)?.v, one(x, 2)?.v];
+      if (cookie !== undefined && token !== undefined) open.set(cookie, { slot: token, begun: t });
     }
     const display = one(event, 2)?.bytes;
     if (display) {
+      seen();
       const d = message(display);
       const [cookie, token, present] = [one(d, 1)?.v, one(d, 2)?.v, one(d, 4)?.v];
       if (cookie !== undefined && token !== undefined && present !== PRESENT_DROPPED)
@@ -166,11 +214,14 @@ export function parseInputTrace(trace: Uint8Array, pid: number): InputTrace {
     const started = cookie === undefined ? undefined : open.get(cookie);
     if (cookie === undefined || !started) continue;
     open.delete(cookie);
+    if ('display' in started || 'token' in started) seen();
     if ('display' in started) presents.set(started.display, { t, unknown: started.unknown });
+    else if ('expected' in started) deadlines.set(started.expected, { begun: started.begun, end: t });
+    else if ('slot' in started) slots.set(started.slot, { begun: started.begun, end: t });
     else surfaces.push(started);
   }
   // A start whose end packet never came (lost, or past the trace's end) is a frame of unknown present.
-  for (const started of open.values()) if (!('display' in started)) surfaces.push({ ...started, unknown: true });
+  for (const started of open.values()) if ('token' in started) surfaces.push({ ...started, unknown: true });
   const frames = surfaces.flatMap(({ begun, token, unknown }): Change[] => {
     if (dropped.has(token)) return [];
     const present = presents.get(token);
@@ -181,7 +232,60 @@ export function parseInputTrace(trace: Uint8Array, pid: number): InputTrace {
     downs: downs.toSorted((a, b) => a - b),
     frames: frames.toSorted((a, b) => a.shown - b.shown),
     realtime: (mono - wall) / 1e6,
+    hitches: hitches(surfaces, deadlines, slots, presents, dropped, vsync),
+    vsync,
+    coverage,
   };
+}
+
+/**
+ * The first loss a TraceStats packet shows for this session: packets the service rejected as invalid, a final flush
+ * that failed, or data its buffers discarded or overwritten before reading, or a writer lost. (Its chunks and
+ * patches discarded are the service's, across every session.)
+ */
+function traceLoss(stats: Map<number, Field[]>): string | undefined {
+  const invalid = one(stats, 10)?.v;
+  if (invalid) return `${invalid} invalid packets`;
+  if (one(stats, 15)?.v === FINAL_FLUSH_FAILED) return 'the final flush failed';
+  for (const b of stats.get(1) ?? []) {
+    const buffer = message(b.bytes ?? new Uint8Array());
+    const lost = {
+      'bytes overwritten': one(buffer, 13)?.v,
+      'chunks overwritten': one(buffer, 3)?.v,
+      'chunks discarded': one(buffer, 18)?.v,
+      'packets lost by a writer': one(buffer, 19)?.v,
+      'ABI violations': one(buffer, 9)?.v,
+    };
+    for (const [what, n] of Object.entries(lost)) if (n) return `${n} ${what}`;
+  }
+  return undefined;
+}
+
+/**
+ * A frame's lateness in the display's refresh periods: from its deadline (its expected surface frame's end) to the
+ * expected start of the display frame that showed it (the app was late), plus that display frame's present against
+ * its own expected end (the composition or the fence was late, or early), the signed parts summed before rounding.
+ * An app's budget may be longer than one refresh: lateness counts from its deadline. A dropped frame was never
+ * shown; one whose present, deadline or display frame is unknown, or with no refresh period, is `unverified`.
+ */
+function hitches(
+  surfaces: readonly { begun: number; token: number; unknown: boolean; surface?: number }[],
+  deadlines: ReadonlyMap<number, { begun: number; end: number }>,
+  slots: ReadonlyMap<number, { begun: number; end: number }>,
+  presents: ReadonlyMap<number, { t: number; unknown: boolean }>,
+  dropped: ReadonlySet<number>,
+  vsync: number | undefined,
+): Late[] {
+  return surfaces.flatMap(({ begun, token, unknown, surface }): Late[] => {
+    if (dropped.has(token)) return [];
+    const due = surface === undefined ? undefined : deadlines.get(surface);
+    const slot = slots.get(token);
+    const present = presents.get(token);
+    if (!due || !slot || !present || unknown || present.unknown || !vsync)
+      return [{ t: due?.end ?? begun, missed: 0, late: 0, unverified: true }];
+    const missed = Math.max(0, Math.round((slot.begun - due.end + present.t - slot.end) / vsync));
+    return missed > 0 ? [{ t: due.end, missed, late: missed * vsync }] : [];
+  });
 }
 
 /** The AndroidInputEvent of a packet: its own field before Android 16, inside winscope_extensions after. */
