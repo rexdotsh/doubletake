@@ -6,13 +6,15 @@ import {
   parseMeminfo,
   refreshPeriod,
   startTicks,
+  activityProcess,
+  uidProcesses,
   verifiedStart,
 } from '../src/android.ts';
 
 test('am start -W', () => {
   const out =
     'Starting: Intent { cmp=dev.x/.MainActivity }\nStatus: ok\nLaunchState: COLD\nActivity: dev.x/.MainActivity\nTotalTime: 812\nWaitTime: 815\nComplete\n';
-  expect(parseAmStart(out)).toEqual({ totalTime: 812, launchState: 'COLD' });
+  expect(parseAmStart(out)).toEqual({ totalTime: 812, launchState: 'COLD', activity: 'dev.x/.MainActivity' });
 });
 
 test('gfxinfo', () => {
@@ -47,13 +49,15 @@ test("a process's start: /proc/<pid>/stat field 22, after a name that may hold s
   expect(startTicks('', 4242)).toBeUndefined();
 });
 
-test("a process start counts only inside its launch window, from the package's one default process", () => {
+test("a process start counts only inside its launch window, from the launched activity's process alone", () => {
+  const app = { pid: 7655, name: 'dev.example.app' };
   const launch = {
     pkg: 'dev.example.app',
     ticks: 22_071,
     hz: 100,
     window: { from: 220_600, to: 224_190 },
-    processes: ['dev.example.app'],
+    activity: { pid: 7655, uid: 10214 },
+    processes: [app],
   };
   expect(verifiedStart(launch)).toEqual({ bootStart: 220_710 });
   // A process forked before the launch (a pre-started zygote worker, an earlier run).
@@ -61,10 +65,15 @@ test("a process start counts only inside its launch window, from the package's o
     startRefusal:
       'the process started -10600 ms from the launch command, outside its 3590 ms window (a process from before the launch)',
   });
-  expect(verifiedStart({ ...launch, processes: ['dev.example.app', 'dev.example.app:ui'] })).toHaveProperty(
+  // A second process of the uid, by any name (a `:ui` suffix or a global one).
+  expect(verifiedStart({ ...launch, processes: [app, { pid: 7700, name: 'dev.example.ui' }] })).toHaveProperty(
     'startRefusal',
   );
-  expect(verifiedStart({ ...launch, processes: ['dev.example.app:ui'] })).toHaveProperty('startRefusal');
+  // The activity runs in another process than the one read.
+  expect(verifiedStart({ ...launch, processes: [{ pid: 7700, name: 'dev.example.app:ui' }] })).toHaveProperty(
+    'startRefusal',
+  );
+  expect(verifiedStart({ ...launch, activity: undefined })).toHaveProperty('startRefusal');
   expect(verifiedStart({ ...launch, ticks: undefined })).toHaveProperty('startRefusal');
 });
 
@@ -91,4 +100,34 @@ test('the refresh period: one supported rate; multi-rate and adaptive displays r
   );
   expect(refreshPeriod(bare, 33)).toBeCloseTo(16.6667, 3);
   expect(refreshPeriod('no displays', 36)).toMatch(/lists no refresh rates/);
+});
+
+// `dumpsys activity activities` and `dumpsys activity processes` lines from an API 36 emulator (names shortened).
+const RECORDS = [
+  '    * Hist  #0: ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
+  '      app=ProcessRecord{1d2aee6 10041:dev.example.app/u0a214}',
+  '    * Hist  #0: ActivityRecord{89164872 u0 dev.example.other/.MainActivity t324}',
+  '      app=ProcessRecord{9a1b2c3 9000:dev.example.other/u0a200}',
+].join('\n');
+
+test("the launched activity's process from Activity Manager's records, only when exactly one", () => {
+  expect(activityProcess(RECORDS, 'dev.example.app/.MainActivity')).toEqual({ pid: 10041, uid: 10214 });
+  expect(activityProcess(RECORDS, 'dev.example.app/.Other')).toBeUndefined();
+  const twice = `${RECORDS}\n    * Hist  #1: ActivityRecord{1 u0 dev.example.app/.MainActivity t326}\n      app=ProcessRecord{2 10050:dev.example.app/u0a214}`;
+  expect(activityProcess(twice, 'dev.example.app/.MainActivity')).toBeUndefined();
+  // A second record of the component that is detached (no process) still makes it ambiguous.
+  const detached = `${RECORDS}\n    * Hist  #1: ActivityRecord{1 u0 dev.example.app/.MainActivity t326}`;
+  expect(activityProcess(detached, 'dev.example.app/.MainActivity')).toBeUndefined();
+});
+
+test("every process of the app's uid, by any name", () => {
+  const out = [
+    '  *APP* UID 10214 ProcessRecord{1d2aee6 10041:dev.example.app/u0a214}',
+    '  *APP* UID 10214 ProcessRecord{3e4f5a6 10077:dev.example.ui/u0a214}',
+    '  *APP* UID 10185 ProcessRecord{bc3c41e 1072:dev.example.launcher/u0a185}',
+  ].join('\n');
+  expect(uidProcesses(out, 10214)).toEqual([
+    { pid: 10041, name: 'dev.example.app' },
+    { pid: 10077, name: 'dev.example.ui' },
+  ]);
 });

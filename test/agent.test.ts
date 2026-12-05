@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUiDump } from '../src/android.ts';
+import { find } from '../src/axe.ts';
 import { checkAppId } from '../src/device.ts';
 import { detach, jobId, progress } from '../src/jobs.ts';
 import { TOOLS, toolResult } from '../src/mcp.ts';
@@ -171,4 +172,12 @@ test('each --host client gets its own remote work dir, and fetches the experimen
   expect(a.work).toBe('.doubletake/runs/exp_same-aaaa');
   expect(a.fetch).toContain(`"$(cat 'exp_same/.owner' 2>/dev/null)" = 'aaaa' ] && `);
   expect(b.fetch).toContain(`= 'bbbb' ] && `);
+});
+
+test('an Android node with both text and a content description matches either', () => {
+  const xml =
+    '<hierarchy rotation="0"><node index="0" text="Buy" resource-id="" class="android.widget.Button" content-desc="Buy pack" bounds="[0,0][100,50]" /></hierarchy>';
+  const elements = parseUiDump(xml);
+  expect(find(elements, { label: 'Buy' })).toHaveLength(1);
+  expect(find(elements, { label: 'Buy pack' })).toHaveLength(1);
 });

@@ -31,9 +31,13 @@ async function aapt2(): Promise<string | undefined> {
 }
 
 /** Parses `am start -W` output: TotalTime is the launch to the first frame. */
-export function parseAmStart(out: string): { totalTime?: number; launchState?: string } {
+export function parseAmStart(out: string): { totalTime?: number; launchState?: string; activity?: string } {
   const total = /TotalTime:\s*(\d+)/.exec(out)?.[1];
-  return { totalTime: total ? Number(total) : undefined, launchState: /LaunchState:\s*(\w+)/.exec(out)?.[1] };
+  return {
+    totalTime: total ? Number(total) : undefined,
+    launchState: /LaunchState:\s*(\w+)/.exec(out)?.[1],
+    activity: /^Activity:\s*(\S+)/m.exec(out)?.[1],
+  };
 }
 
 const attr = (node: string, name: string) =>
@@ -59,6 +63,7 @@ export function parseUiDump(xml: string): Element[] {
     elements.push({
       type: attr(node, 'class').split('.').at(-1) ?? '',
       label: attr(node, 'text') || attr(node, 'content-desc'),
+      ...(attr(node, 'text') && attr(node, 'content-desc') && { alt: attr(node, 'content-desc') }),
       id: attr(node, 'resource-id'),
       frame: { x: x1 ?? 0, y: y1 ?? 0, w: (x2 ?? 0) - (x1 ?? 0), h: (y2 ?? 0) - (y1 ?? 0) },
       prompt: false,
@@ -202,21 +207,58 @@ export function startTicks(stat: string, pid: number): number | undefined {
   return Number.isInteger(ticks) ? ticks : undefined;
 }
 
+/** An app uid from Activity Manager's user and app ids: `u0a214` is 10214. */
+const appUid = (user: string, app: string) => Number(user) * 100_000 + 10_000 + Number(app);
+
 /**
- * The launched process's start on the boot clock (ms), only when it can be this launch's: it started inside the
- * launch command's window (boot clock before and after `am start -W`, 10 ms ticks either side), and the package has
- * exactly one process, the default one, so the activity drew in it. Otherwise why not.
+ * The process holding `component`'s activity, from `dumpsys activity activities` (its `Hist #n: ActivityRecord{…}`
+ * line, then its `app=ProcessRecord{… pid:name/uXaY}`): undefined unless exactly one record is that activity.
+ */
+export function activityProcess(out: string, component: string): { pid: number; uid: number } | undefined {
+  // One entry per record of the component; a record without an app= line (detached) keeps none.
+  const records: ({ pid: number; uid: number } | undefined)[] = [];
+  let mine = false;
+  for (const line of out.split('\n')) {
+    if (/Hist +#\d+:/.test(line)) {
+      mine = line.includes(` ${component} `);
+      if (mine) records.push(undefined);
+    }
+    const app = mine ? /app=ProcessRecord\{\S+ (\d+):\S+\/u(\d+)a(\d+)\}/.exec(line) : null;
+    if (app) {
+      records[records.length - 1] = { pid: Number(app[1]), uid: appUid(app[2] ?? '', app[3] ?? '') };
+      mine = false;
+    }
+  }
+  return records.length === 1 ? records[0] : undefined;
+}
+
+/** Every process of `uid` in `dumpsys activity processes`' `*APP* UID n ProcessRecord{… pid:name/…}` lines. */
+export function uidProcesses(out: string, uid: number): { pid: number; name: string }[] {
+  return out.split('\n').flatMap((line) => {
+    const m = /\*APP\* UID (\d+) ProcessRecord\{\S+ (\d+):([^/\s]+)\//.exec(line);
+    return m && Number(m[1]) === uid ? [{ pid: Number(m[2]), name: m[3] ?? '' }] : [];
+  });
+}
+
+/**
+ * The launched process's start on the boot clock (ms), only when it can be this launch's: it is the process Activity
+ * Manager says holds the launched activity, the only process of the app's uid, and it started inside the launch
+ * command's window (boot clock before and after `am start -W`, 10 ms ticks either side). Otherwise why not.
  */
 export function verifiedStart(launch: {
   pkg: string;
   ticks: number | undefined;
   hz: number;
   window: { from: number | undefined; to: number | undefined };
-  processes: readonly string[];
+  activity: { pid: number; uid: number } | undefined;
+  processes: readonly { pid: number; name: string }[];
 }): { bootStart: number } | { startRefusal: string } {
-  const { pkg, ticks, hz, window, processes } = launch;
-  if (processes.length !== 1 || processes[0] !== pkg)
-    return { startRefusal: `the package ran ${processes.length} processes (${processes.join(', ')}), not just ${pkg}` };
+  const { pkg, ticks, hz, window, activity, processes } = launch;
+  if (!activity) return { startRefusal: `Activity Manager has no single record of the activity ${pkg} launched` };
+  if (processes.length !== 1 || processes[0]?.pid !== activity.pid)
+    return {
+      startRefusal: `the app's uid ran ${processes.length} processes (${processes.map((p) => p.name).join(', ')}), not just the launched activity's (pid ${activity.pid})`,
+    };
   if (ticks === undefined || !hz || window.from === undefined || window.to === undefined)
     return { startRefusal: 'no process start or launch window was read' };
   const start = (ticks * 1000) / hz;
@@ -239,13 +281,20 @@ export const visible = (e: Element, screen: { w: number; h: number }) =>
   e.frame.x + e.frame.w > 0 &&
   e.frame.y + e.frame.h > 0;
 
-const inside = (v: number, size: number) => Math.min(size - 1, Math.max(0, Math.round(v)));
+/** `v` rounded to a whole pixel of `[from, to)`. */
+const inside = (v: number, from: number, to: number) => Math.min(to - 1, Math.max(from, Math.round(v)));
 
-/** The centre of the part of an element on the screen, in whole pixels inside it. */
+/** The centre of the part of an element on the screen, in whole pixels inside both. */
 export function centre(e: Element, screen: { w: number; h: number }): [number, number] {
   const [x1, y1] = [Math.max(0, e.frame.x), Math.max(0, e.frame.y)];
   const [x2, y2] = [Math.min(screen.w, e.frame.x + e.frame.w), Math.min(screen.h, e.frame.y + e.frame.h)];
-  return [inside((x1 + x2) / 2, screen.w), inside((y1 + y2) / 2, screen.h)];
+  return [inside((x1 + x2) / 2, x1, x2), inside((y1 + y2) / 2, y1, y2)];
+}
+
+/** The display as the dump saw it: `wm size` is the natural orientation, a quarter turn swaps its sides. */
+export function oriented(xml: string, size: { w: number; h: number }): { w: number; h: number } {
+  const rotation = Number(/<hierarchy[^>]*\brotation="(\d)"/.exec(xml)?.[1] ?? 0);
+  return rotation % 2 ? { w: size.h, h: size.w } : size;
 }
 
 /** "0:01.23" (toybox ps TIME+) to ms. */
@@ -340,13 +389,14 @@ function device(
         await sleep(250);
         continue;
       }
-      found = find(parseUiDump(xml), t).filter((e) => visible(e, size));
+      const display = oriented(xml, size);
+      found = find(parseUiDump(xml), t).filter((e) => visible(e, display));
       if (found.length > 1 && t.index === undefined)
         throw new Error(
           `${'id' in t ? `id ${t.id}` : `label ${t.label}`}: ${found.length} matches; pick one with index (0 is the first, top to bottom, then left to right)`,
         );
       const hit = found[t.index ?? 0];
-      if (hit) return centre(hit, size);
+      if (hit) return centre(hit, display);
       await sleep(250);
     }
     throw new Error(
@@ -386,13 +436,17 @@ function device(
       restless.delete(pkg);
       await shell(`am force-stop ${pkg}`);
     },
-    async launch(pkg) {
+    async launch(pkg, origin) {
       restless.delete(pkg);
       const before = Date.now();
       // The boot clock (/proc/uptime) on both sides of the launch command: the window its process must start in.
       const out = await shell(`cat /proc/uptime; am start -W -n ${await component(pkg)}; cat /proc/uptime`);
-      const { totalTime } = parseAmStart(out);
-      const pid = Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
+      const { totalTime, activity } = parseAmStart(out);
+      // A filmed launch takes its process from Activity Manager's one record of the launched activity (system_server's
+      // state, no call into the app); the others, and a filmed one without that record, from the package's process.
+      const records = origin ? await shell(`dumpsys activity activities | grep -E 'Hist +#|app=ProcessRecord'`) : '';
+      const holder = activity === undefined ? undefined : activityProcess(records, activity);
+      const pid = holder?.pid ?? Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
       if (!pid) throw new Error(`${pkg} is not running after am start: ${out.trim()}`);
       // TotalTime counts from the intent; the process starts a few ms later. Marks are timed from the intent
       // (ActivityTaskManager's START line), as Android's own TTID is.
@@ -401,22 +455,29 @@ function device(
       ).trim();
       const t = Number(/^\s*(\d+\.\d+)/.exec(startLine)?.[1]);
       const offset = await clockOffset(shell);
-      const [hz = '', stat = '', ...names] = (
-        await shell(`getconf CLK_TCK; cat /proc/${pid}/stat 2>/dev/null || echo; ps -A -o NAME=`)
-      ).split('\n');
-      const uptimes = [...out.matchAll(/^\s*(\d+\.\d+)\s+\d+\.\d+\s*$/gm)].map((m) => Number(m[1]) * 1000);
-      const start = verifiedStart({
-        pkg,
-        ticks: startTicks(stat, pid),
-        hz: Number(hz),
-        window: { from: uptimes[0], to: uptimes.at(-1) },
-        processes: names.map((n) => n.trim()).filter((n) => n === pkg || n.startsWith(`${pkg}:`)),
-      });
-      return {
+      const launched = {
         t0: Number.isFinite(t) && t * 1000 >= before + offset - 5000 ? t * 1000 - offset : before,
         pid,
         ttid: totalTime,
-        ...start,
+      };
+      if (!origin) return launched;
+      // Every process of the activity's uid (Activity Manager's records again), and the start of its process.
+      const [processes, hz = '', stat = ''] = (
+        await shell(
+          `dumpsys activity processes | grep -F '*APP* UID'; echo @@; getconf CLK_TCK; echo @@; cat /proc/${pid}/stat 2>/dev/null || true`,
+        )
+      ).split('@@\n');
+      const uptimes = [...out.matchAll(/^\s*(\d+\.\d+)\s+\d+\.\d+\s*$/gm)].map((m) => Number(m[1]) * 1000);
+      return {
+        ...launched,
+        ...verifiedStart({
+          pkg,
+          ticks: holder ? startTicks(stat.trim(), holder.pid) : undefined,
+          hz: Number(hz.trim()),
+          window: { from: uptimes[0], to: uptimes.at(-1) },
+          activity: holder,
+          processes: holder ? uidProcesses(processes ?? '', holder.uid) : [],
+        }),
       };
     },
     async compile(pkg, mode) {

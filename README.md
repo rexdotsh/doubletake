@@ -338,7 +338,7 @@ Timed results are only as good as the machine is quiet. doubletake measures the 
 
 ## What it can't do
 
-- **Android is new.** The emulator target is implemented and its parsers are tested, but it has not yet run a full bench end to end; the numbers above are from the iOS Simulator.
+- **Android is newer.** Its first full bench was an A/A of a production React Native app (Expo, Hermes, release APK, logged out) on an API 36 emulator on an M5 Pro, 8 pairs per case, one APK on both sides: no case called a difference. Cold start `launch.ttid` +4% [−1% … +10%], idle `cpu.idle` −0.5% [−4.1% … +3.1%], a point tap's `interaction.p50` −1% [−9% … +4%], all underpowered, with secondaries within ±1% where they were steady (`cpu.time`, `cpu.render`, `memory.peak`). Most numbers above are from the iOS Simulator.
 
 - **A busy host.** doubletake reads every other process's CPU time once a second (its own processes and the device's simulator or emulator excluded). Before a block it waits up to 30 minutes for them to use under half the cores; when they hold more than half the cores for 5 s during a block, the experiment is refused (a rerun of one side would give it launches its pair-mate never had). Processes that start and end within one second are not seen: run one bench per machine and nothing heavy beside it.
 

@@ -8,6 +8,8 @@ import { dig, isRecord } from './util.ts';
 export type Element = {
   type: string;
   label: string;
+  /** Another label the element answers to: on Android, its content description when it also has text. */
+  alt?: string;
   id: string;
   frame: { x: number; y: number; w: number; h: number };
   prompt: boolean;
@@ -53,7 +55,9 @@ export function parseTree(tree: unknown, springboard: number | undefined): { sys
 export function find(elements: readonly Element[], target: Exclude<Target, string>): Element[] {
   // An Android resource id also matches by its name alone (`title` for `android:id/title`), as Maestro's does.
   const hit = (e: Element) =>
-    'id' in target ? e.id === target.id || e.id.endsWith(`:id/${target.id}`) : e.label === target.label;
+    'id' in target
+      ? e.id === target.id || e.id.endsWith(`:id/${target.id}`)
+      : e.label === target.label || e.alt === target.label;
   const insideHit = (e: Element): boolean => {
     for (
       let up = e.parent === undefined ? undefined : elements[e.parent];
