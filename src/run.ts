@@ -60,8 +60,11 @@ export type RunResult = {
   values: RunValues;
   /** Metrics the run could not give, with the reason. */
   refused: Record<string, string>;
-  /** `events`: the flashes and jumps a transition metric found, ms from the start of the video. */
-  video?: { file: string; first: number; seconds: number; events?: Transition['events'] };
+  /**
+   * `events`: the flashes and jumps a transition metric found, ms from the start of the video. `unusable`: why the
+   * clip must not be shown as the run (it does not show the app), for side-by-side films.
+   */
+  video?: { file: string; first: number; seconds: number; events?: Transition['events']; unusable?: string };
   /** What the app's probe saw in the window: renders by component, requests. */
   probe?: ProbeDetail;
   /** Each tap's response, ms from its touch-down (`at`, host clock), when the case measures taps. */
@@ -226,7 +229,7 @@ async function analyseVideo(
       ],
       `DisplayChanged: ${moved}, so the recording does not show what was measured`,
     );
-    return { video: { file, first: 0, seconds } };
+    return { video: { file, first: 0, seconds, unusable: `DisplayChanged: ${moved}` } };
   }
   const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
   let events: Transition['events'] | undefined;

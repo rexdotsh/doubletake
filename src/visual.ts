@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { Refusal } from './device.ts';
+import { run } from './sh.ts';
 import { get } from './util.ts';
 
 export type Region = [x: number, y: number, w: number, h: number];
@@ -15,36 +16,100 @@ export function ffmpegPath(): string {
   return process.env.DOUBLETAKE_FFMPEG ?? 'ffmpeg';
 }
 
-/** Decodes a video to small gray frames at a constant 60 fps (variable-rate frames are repeated). */
+/**
+ * Decodes a video to small gray frames at a constant 60 fps from its start: each slot holds the last frame shown
+ * at or before it (a variable-rate frame repeats until the next), by the frames' presentation times.
+ */
 export async function decodeFrames(file: string): Promise<Uint8Array[]> {
-  return (await decode(file, 'error', ['-vf', `fps=${FPS},scale=${WIDTH}:${HEIGHT},format=gray`])).frames;
+  return resample(await decodeTimed(file));
 }
 
 /**
- * Decodes every frame the recorder wrote, at its own time (ms from the start of the video). The simulator's
- * recorder writes a frame only when the screen changed, so a frame's time is when that change was on screen.
+ * The 60 fps slots from 0 up to and including the first one at or after the last frame's time, so a final frame
+ * off the grid is kept; each slot is the last frame shown at or before it (the first frame before any).
+ */
+export function resample({ frames, times }: { frames: Uint8Array[]; times: number[] }): Uint8Array[] {
+  const last = times.at(-1);
+  if (last === undefined) return [];
+  const out: Uint8Array[] = [];
+  let k = 0;
+  for (let slot = 0; ; slot++) {
+    const t = (slot * 1000) / FPS;
+    while (k + 1 < times.length && get(times, k + 1) <= t) k++;
+    out.push(get(frames, k));
+    if (t >= last) break;
+  }
+  return out;
+}
+
+/**
+ * Decodes every frame the recorder wrote, at its own presentation time (ms from the start of the video). The
+ * simulator's recorder writes a frame only when the screen changed, so a frame's time is when that change was on
+ * screen. The times are each frame's own PTS, read by ffprobe: ffmpeg's decoder can time frames by a guess (from
+ * the DTS, about a second early in the simulator's B-frame recordings). A timeline that has a frame without one,
+ * or goes back, is refused.
  */
 export async function decodeTimed(file: string): Promise<{ frames: Uint8Array[]; times: number[] }> {
-  // showinfo prints each frame's time at the info level.
-  const { frames, stderr } = await decode(file, 'info', [
-    '-fps_mode',
-    'passthrough',
-    '-vf',
-    `scale=${WIDTH}:${HEIGHT},format=gray,showinfo`,
+  const [frames, probe] = await Promise.all([
+    decode(file),
+    run(ffprobePath(), [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'frame=pts_time',
+      '-of',
+      'csv=p=0',
+      file,
+    ]),
   ]);
-  const times = [...stderr.matchAll(/\bpts_time:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]) * 1000);
+  const times = presentationTimes(probe.stdout);
   if (times.length !== frames.length)
-    throw new Error(`ffmpeg gave ${frames.length} frames and ${times.length} frame times for ${file}`);
+    throw new Error(`ffmpeg gave ${frames.length} frames and ffprobe ${times.length} frame times for ${file}`);
   return { frames, times };
 }
 
-function decode(
-  file: string,
-  level: 'error' | 'info',
-  filter: readonly string[],
-): Promise<{ frames: Uint8Array[]; stderr: string }> {
+/** ffprobe's `frame=pts_time` lines as ms, in presentation order; refused unless every frame has one and none go back. */
+export function presentationTimes(csv: string): number[] {
+  const times = csv
+    .split('\n')
+    .map((l) => l.trim().replace(/,$/, ''))
+    .filter(Boolean)
+    .map((l) => (/^-?\d+(\.\d+)?$/.test(l) ? Number(l) * 1000 : Number.NaN));
+  const missing = times.findIndex((t) => !Number.isFinite(t));
+  if (missing >= 0) throw new Refusal('NoFrameTimes', `frame ${missing + 1} of the recording has no presentation time`);
+  const back = times.findIndex((t, i) => i > 0 && t < get(times, i - 1));
+  if (back >= 0)
+    throw new Refusal(
+      'FrameTimesOutOfOrder',
+      `the recording's frame ${back + 1} is shown before the frame ahead of it (${get(times, back - 1).toFixed(1)} → ${get(times, back).toFixed(1)} ms): its timeline cannot be trusted`,
+    );
+  return times;
+}
+
+export function ffprobePath(): string {
+  const ffmpeg = ffmpegPath();
+  return ffmpeg.endsWith('ffmpeg') ? `${ffmpeg.slice(0, -'ffmpeg'.length)}ffprobe` : 'ffprobe';
+}
+
+/** Every frame, in presentation order, as small gray frames on stdout (each frame passed through, none made up). */
+function decode(file: string): Promise<Uint8Array[]> {
   return new Promise((resolve, reject) => {
-    const args = ['-hide_banner', '-v', level, '-i', file, ...filter, '-f', 'rawvideo', '-'];
+    const args = [
+      '-hide_banner',
+      '-v',
+      'error',
+      '-i',
+      file,
+      '-fps_mode',
+      'passthrough',
+      '-vf',
+      `scale=${WIDTH}:${HEIGHT},format=gray`,
+      '-f',
+      'rawvideo',
+      '-',
+    ];
     const child = spawn(ffmpegPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let stderr = '';
@@ -58,7 +123,7 @@ function decode(
       const size = WIDTH * HEIGHT;
       const frames: Uint8Array[] = [];
       for (let at = 0; at + size <= all.length; at += size) frames.push(all.subarray(at, at + size));
-      resolve({ frames, stderr });
+      resolve(frames);
     });
   });
 }

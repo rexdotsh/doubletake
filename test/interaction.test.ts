@@ -13,6 +13,12 @@ import {
   touchDowns,
 } from '../src/interaction.ts';
 import { parseInputTrace } from '../src/perfetto.ts';
+import { decodeTimed, ffmpegPath, ffprobePath, presentationTimes, resample } from '../src/visual.ts';
+import { get } from '../src/util.ts';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const at = (...shown: number[]): Change[] => shown.map((t) => ({ begun: t, shown: t }));
 const none = () => Promise.resolve();
@@ -319,4 +325,75 @@ test('a timed window records each tap with when its command began and returned',
     { start: 1, done: 2 },
     { start: 1, done: 2 },
   ]);
+});
+
+test('frame times are each frame’s own PTS, refused when one is missing or goes back', () => {
+  expect(presentationTimes('0.000000\n0.016667\n1.500000,\n')).toEqual([0, 16.667, 1500]);
+  expect(refusal(() => presentationTimes('0.0\nN/A\n0.1\n'))).toBe('NoFrameTimes');
+  expect(refusal(() => presentationTimes('0.0\n0.567\n0.550\n'))).toBe('FrameTimesOutOfOrder');
+});
+
+test('a variable-rate recording resamples to 60 fps by presentation time, each slot the frame then on screen', () => {
+  const [a, b, c] = [new Uint8Array([1]), new Uint8Array([2]), new Uint8Array([3])];
+  const slots = resample({ frames: [a, b, c], times: [0, 40, 100] });
+  expect(slots.map((f) => f[0])).toEqual([1, 1, 1, 2, 2, 2, 3]);
+});
+
+test('a final frame off the 60 fps grid is kept, so a late change is not read as a settled screen', () => {
+  const [a, b, c] = [new Uint8Array([1]), new Uint8Array([2]), new Uint8Array([3])];
+  const slots = resample({ frames: [a, b, c], times: [0, 500, 2020] });
+  // 2020 ms falls between slots 121 (2016.7 ms) and 122 (2033.3 ms): slot 122 holds the last frame.
+  expect(slots).toHaveLength(123);
+  expect(slots.at(-1)?.[0]).toBe(3);
+  expect(slots.at(-2)?.[0]).toBe(2);
+});
+
+const tools = [ffmpegPath(), ffprobePath()].every((t) => spawnSync(t, ['-version']).status === 0);
+test.skipIf(!tools)('a variable-rate H.264 clip with B-frames decodes at its frames’ presentation times', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'doubletake-vfr-'));
+  try {
+    const file = join(dir, 'vfr.mp4');
+    // 30 frames, the second half shown 100 ms apart instead of 33: their PTS say so, whatever the decode order.
+    const made = spawnSync(ffmpegPath(), [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc=size=144x312:rate=30',
+      '-frames:v',
+      '30',
+      '-vf',
+      "setpts='if(lt(N,15),N/30,0.5+(N-15)*0.1)/TB'",
+      '-fps_mode',
+      'passthrough',
+      '-c:v',
+      'libx264',
+      '-bf',
+      '2',
+      '-g',
+      '12',
+      '-video_track_timescale',
+      '600',
+      file,
+    ]);
+    if (made.status !== 0) return;
+    const { frames, times } = await decodeTimed(file);
+    expect(frames).toHaveLength(30);
+    expect(Math.round(get(times, 14))).toBe(467);
+    expect(Math.round(get(times, 15))).toBe(500);
+    expect(Math.round(get(times, 29))).toBe(1900);
+    expect(times.every((t, i) => i === 0 || t > get(times, i - 1))).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a recording's open, timed at its frames' presentation times, answers at once", () => {
+  // From a production app's card-detail round trip (iOS release build, iPhone 17 simulator), as decoded with the
+  // DTS ignored: an open tapped 17 577 ms into the video, the next action 2 683 ms later. Decoded by DTS (1 087 ms
+  // before each frame's PTS in that recording), the same open read 1 659 ms.
+  const tap = { at: 17_577, until: 17_577 + 2683 };
+  const pts = [17_615, 17_632, 17_648, 17_682, 17_735, 17_878, 17_895, 17_905, 18_048, 18_732, 18_747];
+  expect(responses([tap], at(...pts))).toEqual([{ first: 38, settle: 471 }]);
 });

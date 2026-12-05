@@ -17,7 +17,7 @@ import { type Host, OWNER_ENV, OWNER_FILE, runRemote, sendArtifact } from './rem
 import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
 import { type Experiment, type Variant, claimExperiment, home, loadExperiment, newId } from './store.ts';
-import { ffmpegPath } from './visual.ts';
+import { ffmpegPath, ffprobePath } from './visual.ts';
 import { CLAIM_ENV, detach, jobId, progress } from './jobs.ts';
 import { openExperiment } from './open.ts';
 import { query } from './query.ts';
@@ -507,6 +507,7 @@ async function status(): Promise<void> {
     ['python3', '/usr/bin/python3', 'iOS process start times'],
     ['adb', 'adb', 'Android'],
     ['ffmpeg', ffmpegPath(), 'launch.visual and side-by-side video'],
+    ['ffprobe', ffprobePath(), 'the frame times of recordings'],
     ['axe', 'axe', 'taps and swipes on the iOS Simulator'],
     ['maestro', 'maestro', 'maestro steps, and Android taps on an element'],
   ];
