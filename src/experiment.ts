@@ -22,7 +22,7 @@ import { INTERACTION_METRICS } from './interaction.ts';
 import { RecorderStuck, type RunResult, filmed, runOnce } from './run.ts';
 import { type Comparison, LOOKS, MIN_PAIRS, POCOCK_LEVEL, compare, median } from './stats.ts';
 import { type Experiment, type Series, type Variant, lockDevice, saveExperiment } from './store.ts';
-import { sleep } from './sh.ts';
+import { run, sleep } from './sh.ts';
 import { type Clip, sideBySide } from './video.ts';
 import { get } from './util.ts';
 
@@ -150,6 +150,27 @@ async function quiet(o: BenchOptions): Promise<void> {
     said = true;
     await sleep(10_000);
   }
+}
+
+/** A pause between pairs at least this long (the host ran other work) re-warms both sides before the next pair. */
+const REWARM_MS = 10_000;
+
+/**
+ * `DOUBLETAKE_BETWEEN_PAIRS`: a shell command run on the bench's host between pairs and between cases, never inside
+ * one, such as a lock queue's yield that lets queued builds run. Returns how long it took; a nonzero exit ends the
+ * bench.
+ */
+export async function betweenPairs(log: (line: string) => void): Promise<number> {
+  const cmd = process.env.DOUBLETAKE_BETWEEN_PAIRS;
+  if (!cmd) return 0;
+  const started = Date.now();
+  const { code, stdout, stderr } = await run('sh', ['-c', cmd], { check: false });
+  for (const line of stdout.split('\n')) if (line.trim()) log(line.trim());
+  if (code !== 0)
+    throw new Error(
+      `DOUBLETAKE_BETWEEN_PAIRS exited ${code}: ${(stderr.trim() || stdout.trim()).split('\n').slice(-3).join(' ')}`,
+    );
+  return Date.now() - started;
 }
 
 const round2 = (x: number) => Math.round(x * 100) / 100;
@@ -303,11 +324,21 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
   let stopped = `${maxPairs} pairs`;
   let primary: Comparison | null = null;
 
+  if (o.cases.indexOf(name) > 0) await betweenPairs(o.log); // the warm-up blocks follow any pause
   o.log(`${name}: warm-up blocks (discarded)`);
   await block(o, name, c, o.base, 'warm');
   await block(o, name, c, o.head, 'warm');
+  const pauses: { before: number; s: number }[] = [];
 
   for (let i = 0; i < maxPairs; i++) {
+    const paused = i > 0 ? await betweenPairs(o.log) : 0;
+    if (paused >= REWARM_MS) {
+      // Other work ran on the host: both sides start the next pair from the same fresh state again.
+      pauses.push({ before: i + 1, s: Math.round(paused / 1000) });
+      o.log(`${name}: paused ${Math.round(paused / 1000)} s before pair ${i + 1}; warm-up blocks again (discarded)`);
+      await block(o, name, c, o.base, `warm${i}`);
+      await block(o, name, c, o.head, `warm${i}`);
+    }
     const order = i % 2 === 0 ? [o.base, o.head] : [o.head, o.base];
     const first = await block(o, name, c, get(order, 0), `p${i}`);
     const second = await block(o, name, c, get(order, 1), `p${i}`);
@@ -366,6 +397,7 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     declared: [c.primary, ...(c.metrics ?? [])],
     ...probeOf(pairs),
     pairs: pairs.length,
+    ...(pauses.length && { pauses }),
     stopped: primary.decided
       ? stopped
       : pairs.length < MIN_PAIRS

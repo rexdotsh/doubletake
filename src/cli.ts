@@ -83,6 +83,8 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   --json                  print the experiment record (look, query, progress: JSON too)
   --detach                bench and check: start in the background, print the experiment id (see progress)
 
+  environment (on the host): DOUBLETAKE_BUSY_LIMIT, DOUBLETAKE_IGNORE_BACKGROUND, DOUBLETAKE_BETWEEN_PAIRS (README)
+
   exit codes: 0 done · 1 error · 4 a primary or a case was refused · 5 not every primary decided · 6 regression
 `;
 

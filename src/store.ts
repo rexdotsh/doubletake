@@ -31,6 +31,8 @@ export type Series = {
   /** Each side's typical window from the app's probe (the run with the median renders). */
   probe?: { base?: ProbeDetail; head?: ProbeDetail };
   pairs: number;
+  /** Pauses between pairs for other work on the host (`DOUBLETAKE_BETWEEN_PAIRS`): before which pair, how long. */
+  pauses?: { before: number; s: number }[];
   stopped: string;
   minutes: number;
 };
