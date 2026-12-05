@@ -34,6 +34,7 @@ export const TOOLS: Tool[] = [
     flags: {
       head: 'the build: .app, .apk or installed:<id>',
       case: 'only this case',
+      quick: "true: only the bench file's first case (unless case is given)",
       platform: 'ios or android',
       device: 'udid, name or serial',
       profile: 'true: one profiled run per case after the check',
@@ -50,6 +51,7 @@ export const TOOLS: Tool[] = [
       base: 'the before build',
       head: 'the after build',
       case: 'only this case',
+      quick: "true: only the bench file's first case (unless case is given)",
       pairs: 'auto or a number',
       runs: 'measured runs per block',
       labels: 'base,head names',
@@ -166,8 +168,8 @@ async function call(
   if (positional) args.push(positional);
   for (const flag of Object.keys(tool.flags)) {
     const v = text(flag);
-    if (flag === 'profile') {
-      if (v === 'true') args.push('--profile');
+    if (flag === 'profile' || flag === 'quick') {
+      if (v === 'true') args.push(`--${flag}`);
     } else if (v) args.push(`--${flag}`, v);
   }
   if (name === 'check') args.push('--json');

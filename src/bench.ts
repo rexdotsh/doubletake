@@ -383,3 +383,12 @@ export async function loadBench(file: string): Promise<Bench> {
   const mod: unknown = await import(pathToFileURL(path).href);
   return validate(isRecord(mod) ? mod.default : undefined);
 }
+
+/** The cases a run covers: the named ones, else the first with quick, else all. */
+export function selectCases(bench: Bench, wanted: string[] | undefined, quick = false): string[] {
+  const all = Object.keys(bench.cases);
+  for (const name of wanted ?? [])
+    if (!all.includes(name)) throw new Error(`no case ${name} (cases: ${all.join(', ')})`);
+  if (wanted?.length) return wanted;
+  return quick ? all.slice(0, 1) : all;
+}
