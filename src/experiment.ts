@@ -82,7 +82,7 @@ export function compileWarnings(plan: Experiment['plan']): string[] {
   const all = new Set(Object.values(read).flat());
   return all.size > 1
     ? [
-        `the sides read different ART states after compiling ${plan.compile?.mode} (${sides.join(', ')}): a build without a baseline profile falls back to verify, and the comparison includes that`,
+        `the sides read different ART states after compiling ${plan.compile?.mode} (${sides.join(', ')}): speed-profile compiles only what profiles ART has at that moment (none reads verify; a baseline profile the app installs at run time is not used yet), and the comparison includes that`,
       ]
     : [];
 }
@@ -95,7 +95,8 @@ const BUSY_SHARE = 0.5;
 
 const limit = () => cpus().length * BUSY_SHARE;
 
-const isDevice = (o: Pick<BenchOptions, 'device'>) => (command: string) => o.device.isHostProcess(command);
+const isDevice = (o: Pick<BenchOptions, 'device'>) => (command: string, pid: number) =>
+  o.device.isHostProcess(command, pid);
 
 /**
  * Waits until other processes use under half the host's cores over 5 s. All waits of one experiment share one

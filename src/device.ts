@@ -57,7 +57,7 @@ export interface Device {
   readonly name: string;
   readonly os: string;
   /** Whether a host process (its `ps` command line) is the root of this device: its launchd_sim or qemu. */
-  isHostProcess(command: string): boolean;
+  isHostProcess(command: string, pid: number): boolean;
   /**
    * Puts the installed app in one ART state (Android) and returns the compiler filter it reads after, so both
    * sides start each block alike: JIT profiles from earlier blocks are cleared first.

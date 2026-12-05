@@ -24,6 +24,7 @@ const TOOLS: Tool[] = [
       platform: 'ios or android',
       device: 'udid, name or serial',
       profile: 'true: one profiled run per case after the check',
+      compile: 'Android ART state: speed-profile (default), verify, speed or none',
       host: 'ssh command of the machine with the device',
       'host-init': 'shell run first on the host',
     },

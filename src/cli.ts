@@ -55,7 +55,7 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   --side-by-side          iOS: install both builds as copies under <bundle id>.doubletake{base,head}, so both stay
                           installed (no reinstall per block); copies have no entitlements and fresh containers
   --compile <mode>        Android: the ART state each block starts in, after clearing earlier blocks' JIT
-                          profiles: speed-profile (default: the build's baseline profile, as a fresh install),
+                          profiles: speed-profile (default: the profiles ART has at compile time, such as an installed baseline profile),
                           verify (no AOT code), speed (all AOT), or none (left as installed)
   --queue <duration>      how long the whole bench may wait for a quiet host (default 30m), then exit 4
   --fail-on-regression    exit 6 when a primary is worse (CI)

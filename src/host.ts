@@ -25,8 +25,12 @@ export function parsePs(out: string): Proc[] {
 }
 
 /** Processes outside doubletake's tree and the device's root process and its descendants. */
-export function others(procs: readonly Proc[], self: number, isDevice: (command: string) => boolean): Proc[] {
-  const mine = new Set(procs.filter((p) => p.pid === self || isDevice(p.command)).map((p) => p.pid));
+export function others(
+  procs: readonly Proc[],
+  self: number,
+  isDevice: (command: string, pid: number) => boolean,
+): Proc[] {
+  const mine = new Set(procs.filter((p) => p.pid === self || isDevice(p.command, p.pid)).map((p) => p.pid));
   for (let grew = true; grew;) {
     grew = false;
     for (const p of procs)
@@ -38,7 +42,7 @@ export function others(procs: readonly Proc[], self: number, isDevice: (command:
   return procs.filter((p) => !mine.has(p.pid));
 }
 
-export async function snapshot(isDevice: (command: string) => boolean): Promise<CpuSnapshot> {
+export async function snapshot(isDevice: (command: string, pid: number) => boolean): Promise<CpuSnapshot> {
   // `comm` (the executable's path, last so it may hold spaces) names a program; `command` adds its arguments.
   const [all, comm] = await Promise.all([
     run('ps', ['-Ao', 'pid=,ppid=,time=,command=']),
@@ -94,7 +98,7 @@ export function addByProgram(a: CpuSnapshot, b: CpuSnapshot, into: Map<string, n
   }
 }
 
-export function watchOthers(isDevice: (command: string) => boolean): { stop(): Promise<Others> } {
+export function watchOthers(isDevice: (command: string, pid: number) => boolean): { stop(): Promise<Others> } {
   const state: { running: boolean; error?: unknown } = { running: true };
   const intervals: Interval[] = [];
   const loop = (async () => {

@@ -63,30 +63,53 @@ export function parseMeminfo(out: string): { pss?: number; rss?: number } {
 
 /**
  * The compiler filter of a package's primary code, from `pm art dump <pkg>` (API 34+) or `dumpsys package dexopt`:
- * the `[status=…]` values in the package's section, joined when its files or ABIs differ.
+ * one `[status=…]` per APK and ABI in the package's section. One status alone reads as just that filter; otherwise
+ * each is named by its file and ABI, in the dump's order, so a base and a split that swap filters differ.
+ * Secondary dex files (loaded by the app at run time) are left out.
  */
 export function parseDexoptStatus(out: string, pkg: string): string | undefined {
   const lines = out.split('\n');
   const from = lines.findIndex((l) => l.trim() === `[${pkg}]`);
   if (from < 0) return undefined;
-  const to = lines.findIndex((l, i) => i > from && /^\s*\[[\w.]+\]\s*$/.test(l));
-  const statuses = new Set(
-    lines
-      .slice(from + 1, to < 0 ? undefined : to)
-      .flatMap((l) => [...l.matchAll(/\[status=([\w-]+)\]/g)].map((m) => m[1] ?? '')),
-  );
-  return statuses.size ? [...statuses].toSorted().join('+') : undefined;
+  const rows: string[] = [];
+  let file = '';
+  for (const line of lines.slice(from + 1)) {
+    if (/^\s*\[[\w.]+\]\s*$/.test(line) || /secondary/i.test(line)) break;
+    const path = /^\s*path:\s*(\S+)/.exec(line)?.[1];
+    if (path) file = path.split('/').at(-1) ?? path;
+    const abi = /^\s*([\w-]+):\s*\[status=([\w-]+)\]/.exec(line);
+    if (abi) rows.push(`${file} ${abi[1]} ${abi[2]}`);
+  }
+  if (rows.length === 1) return rows[0]?.split(' ').at(-1);
+  return rows.length ? rows.join(', ') : undefined;
 }
 
 /**
- * Whether a host process is the emulator behind `serial`: qemu started with its console port, or with no `-port`
- * at all, which takes the first free one (5554 when it is the only emulator).
+ * Whether a host process is the emulator behind `serial`: the process listening on its console port when that is
+ * known (`listener`), else a qemu started with that console port (`-port N` or `-ports N,M`). A qemu started
+ * without one cannot be told from another emulator, so it counts as other load, never as this device.
  */
-export function isEmulatorProcess(command: string, serial: string): boolean {
+export function isEmulatorProcess(command: string, pid: number, serial: string, listener?: number): boolean {
   const port = /^emulator-(\d+)$/.exec(serial)?.[1];
-  if (!port || !/qemu-system/.test(command)) return false;
-  const given = /(?:^|\s)-port\s+(\d+)/.exec(command)?.[1];
-  return (given ?? '5554') === port;
+  if (!port) return false;
+  if (listener !== undefined) return pid === listener;
+  return /qemu-system/.test(command) && /(?:^|\s)-ports?\s+(\d+)/.exec(command)?.[1] === port;
+}
+
+/** The host process listening on an emulator's console port (its qemu), from `lsof`, when there is one. */
+async function consoleListener(serial: string): Promise<number | undefined> {
+  const port = /^emulator-(\d+)$/.exec(serial)?.[1];
+  if (!port) return undefined;
+  const out = await run('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { check: false }).catch(
+    () => undefined,
+  );
+  const pids = new Set(
+    out?.stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => /^\d+$/.test(l)),
+  );
+  return pids.size === 1 ? Number([...pids][0]) : undefined;
 }
 
 /** "0:01.23" (toybox ps TIME+) to ms. */
@@ -116,6 +139,7 @@ export async function androidDevice(want?: string): Promise<Device> {
     name: `${model ?? 'Android'}${qemu === '1' ? ' (emulator)' : ''}`,
     os: `${release ?? '?'} (API ${sdk ?? '?'})`,
     api: Number(sdk),
+    listener: await consoleListener(serial),
   });
 }
 
@@ -123,7 +147,7 @@ function device(
   serial: string,
   adb: Adb,
   shell: (cmd: string) => Promise<string>,
-  { name, os, api }: { name: string; os: string; api: number },
+  { name, os, api, listener }: { name: string; os: string; api: number; listener: number | undefined },
 ): Device {
   const components = new Map<string, string>();
   let traceable: boolean | undefined;
@@ -147,8 +171,7 @@ function device(
   return {
     platform: 'android',
     id: serial,
-    // An emulator is a host qemu process started with its console port, which the serial carries.
-    isHostProcess: (command) => isEmulatorProcess(command, serial),
+    isHostProcess: (command, pid) => isEmulatorProcess(command, pid, serial, listener),
     name,
     os,
     async prepare() {
@@ -197,8 +220,11 @@ function device(
     },
     async compile(pkg, mode) {
       for (const cmd of mode === 'none' ? [] : [`--reset ${pkg}`, `-f -m ${mode} ${pkg}`]) {
-        const out = await shell(`cmd package compile ${cmd} 2>&1`);
-        if (!out.includes('Success')) throw new Error(`cmd package compile ${cmd}: ${out.trim()}`);
+        const out = await shell(`cmd package compile ${cmd} 2>&1 || true`);
+        if (out.includes('Success')) continue;
+        throw new Error(
+          `cmd package compile ${cmd}: ${out.trim()}${cmd.startsWith('--reset') ? ' (before Android 14 it can need root: use a rooted emulator image, or --compile none)' : ''}`,
+        );
       }
       const dump = await shell(`pm art dump ${pkg} 2>/dev/null || dumpsys package dexopt`);
       const status = parseDexoptStatus(dump, pkg);

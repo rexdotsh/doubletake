@@ -15,11 +15,19 @@ const DUMP = `[dev.example.app]
     arm64: [status=speed-profile] [reason=install] [primary-abi]
 `;
 
+const split = (base: string, feature: string) =>
+  `[dev.example.app]\n  path: /data/app/x/base.apk\n    arm64: [status=${base}] [reason=cmdline]\n  path: /data/app/x/split_feature.apk\n    arm64: [status=${feature}] [reason=cmdline]\nDexopt state for secondary dex files:\n  /data/user/0/dev.example.app/code_cache/x.dex\n    arm64: [status=run-from-apk]\n`;
+
 test('ART status: the package section only, its filters joined when they differ', () => {
   expect(parseDexoptStatus(DUMP, 'dev.example.app')).toBe('verify');
   expect(parseDexoptStatus(DUMP, 'dev.example.other')).toBe('speed-profile');
-  const split = `[dev.example.app]\n  path: base.apk\n    arm64: [status=speed] [reason=cmdline]\n  path: split_feature.apk\n    arm64: [status=verify] [reason=cmdline]\n`;
-  expect(parseDexoptStatus(split, 'dev.example.app')).toBe('speed+verify');
+  expect(parseDexoptStatus(split('speed', 'verify'), 'dev.example.app')).toBe(
+    'base.apk arm64 speed, split_feature.apk arm64 verify',
+  );
+  // Swapped between base and split: a different state, never the same set.
+  expect(parseDexoptStatus(split('verify', 'speed'), 'dev.example.app')).toBe(
+    'base.apk arm64 verify, split_feature.apk arm64 speed',
+  );
   expect(parseDexoptStatus(DUMP, 'dev.example.missing')).toBeUndefined();
 });
 

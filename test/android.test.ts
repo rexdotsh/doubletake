@@ -18,12 +18,16 @@ test('meminfo totals', () => {
   expect(parseMeminfo(out)).toEqual({ pss: 150, rss: 250 });
 });
 
-test('the emulator behind a serial: its -port, or none for the first one', () => {
+test('the emulator behind a serial: the console listener when known, else its -port or -ports', () => {
   const qemu = '/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd pixel -no-window';
-  expect(isEmulatorProcess(qemu, 'emulator-5554')).toBe(true);
-  expect(isEmulatorProcess(qemu, 'emulator-5556')).toBe(false);
-  expect(isEmulatorProcess(`${qemu} -port 5556`, 'emulator-5556')).toBe(true);
-  expect(isEmulatorProcess(`${qemu} -port 5556`, 'emulator-5554')).toBe(false);
-  expect(isEmulatorProcess('/usr/bin/node app.js -port 5554', 'emulator-5554')).toBe(false);
-  expect(isEmulatorProcess(qemu, 'R58M123')).toBe(false);
+  // Two portless emulators: only the one listening on the serial's console port is the device.
+  expect(isEmulatorProcess(qemu, 100, 'emulator-5554', 100)).toBe(true);
+  expect(isEmulatorProcess(qemu, 200, 'emulator-5554', 100)).toBe(false);
+  // No listener known: a portless qemu is other load, a given port must match.
+  expect(isEmulatorProcess(qemu, 100, 'emulator-5554')).toBe(false);
+  expect(isEmulatorProcess(`${qemu} -port 5556`, 1, 'emulator-5556')).toBe(true);
+  expect(isEmulatorProcess(`${qemu} -ports 5556,5557`, 1, 'emulator-5556')).toBe(true);
+  expect(isEmulatorProcess(`${qemu} -ports 5556,5557`, 1, 'emulator-5554')).toBe(false);
+  expect(isEmulatorProcess('/usr/bin/node app.js -port 5554', 1, 'emulator-5554')).toBe(false);
+  expect(isEmulatorProcess(qemu, 1, 'R58M123', 1)).toBe(false);
 });
