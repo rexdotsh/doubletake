@@ -85,6 +85,8 @@ export type InputTrace = {
   realtime: number;
   hitches: Late[];
   vsync?: number;
+  /** Every expected display frame's start, in order: SurfaceFlinger's wake-ups, on the display's vsync. */
+  slots: number[];
   coverage: { started?: number; stopped?: number; last?: number; loss?: string };
 };
 
@@ -234,6 +236,7 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     realtime: (mono - wall) / 1e6,
     hitches: hitches(surfaces, deadlines, slots, presents, dropped, vsync),
     vsync,
+    slots: [...slots.values()].map((s) => s.begun).toSorted((a, b) => a - b),
     coverage,
   };
 }
@@ -285,6 +288,27 @@ function hitches(
       return [{ t: due?.end ?? begun, missed: 0, late: 0, unverified: true }];
     const missed = Math.max(0, Math.round((slot.begun - due.end + present.t - slot.end) / vsync));
     return missed > 0 ? [{ t: due.end, missed, late: missed * vsync }] : [];
+  });
+}
+
+/** How far from a whole number of refresh periods a gap between two wake-ups may be (vsync jitter). */
+const RATE_SLACK = 0.1;
+
+/**
+ * Whether the display kept refresh period `vsync` through [from, to]: SurfaceFlinger wakes on the display's vsync,
+ * so every gap between consecutive expected display frames there (and the one into the window) is a whole number of
+ * periods. A mode switch inside the window (a touch boost from 60 to 120 Hz) leaves gaps of half a period: the
+ * edges' reads cannot see it, the wake-ups do.
+ */
+export function steadyRate(slots: readonly number[], vsync: number, from: number, to: number): boolean {
+  const first = Math.max(
+    0,
+    slots.findLastIndex((t) => t < from),
+  );
+  const inside = slots.slice(first).filter((t) => t <= to);
+  return inside.slice(1).every((t, i) => {
+    const periods = (t - (inside[i] ?? t)) / vsync;
+    return Math.round(periods) >= 1 && Math.abs(periods - Math.round(periods)) <= RATE_SLACK;
   });
 }
 

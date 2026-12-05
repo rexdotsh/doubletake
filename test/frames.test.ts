@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { countersIn, parseSdkLine } from '../src/events.ts';
 import { hitchValues, hitchesIn } from '../src/frames.ts';
-import { parseInputTrace } from '../src/perfetto.ts';
+import { parseInputTrace, steadyRate } from '../src/perfetto.ts';
 
 // A minimal protobuf writer for synthetic traces.
 const varint = (n: number): number[] => {
@@ -81,6 +81,22 @@ test('FrameTimeline: lateness in refresh periods, from the deadline to the displ
   // Without the display's refresh period, a frame is never scored on time.
   const blind = parseInputTrace(bytes([...frame(1, 100, 11), ...display(11, 100)]), PID);
   expect(blind.hitches).toEqual([{ t: 100, missed: 0, late: 0, unverified: true }]);
+});
+
+test('a refresh-rate switch inside the window (60 → 120 → 60 Hz) is seen in the wake-ups, never scored at 60 Hz', () => {
+  const at60 = (from: number, n: number) => Array.from({ length: n }, (_, k) => from + k * V);
+  const boosted = [
+    ...at60(0, 6),
+    ...Array.from({ length: 6 }, (_, k) => 6 * V + (k + 1) * (V / 2)),
+    ...at60(9 * V + V, 6),
+  ];
+  expect(steadyRate(boosted, V, 0, 20 * V)).toBe(false);
+  // Outside the window it does not matter; idle stretches (several periods between wake-ups) are fine.
+  expect(steadyRate(boosted, V, 10 * V, 20 * V)).toBe(true);
+  expect(steadyRate([0, V, 4 * V, 5 * V + 0.8], V, 0, 10 * V)).toBe(true);
+  expect(steadyRate([0, V, 1.6 * V], V, 0, 10 * V)).toBe(false);
+  // The trace gives the wake-ups: expected display frames' starts, in order.
+  expect(trace(...display(2, 50), ...display(1, 10)).slots).toEqual([10, 50]);
 });
 
 const stats = (field: number, n: number) => packet(int(10, 2), msg(35, msg(1, int(field, n))));
