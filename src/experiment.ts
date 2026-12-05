@@ -553,7 +553,8 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     await compile(o, v);
     await quiet(o);
   };
-  if (o.profile) await betweenPairs(o.log);
+  if (o.profile && o.cases.some((c) => !o.experiment.refused_cases?.some((r) => r.case === c)))
+    await betweenPairs(o.log);
   await profiles(o, [o.base, o.head], prepare);
   const directed = o.experiment.series.filter(
     (s) => s.primary.verdict_kind === 'better' || s.primary.verdict_kind === 'worse',
