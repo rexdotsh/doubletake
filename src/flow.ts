@@ -23,6 +23,8 @@ export type FlowState = {
   alerts?: readonly string[];
   /** Set for a timed window that measures taps (which holds only taps): each one sent, in order. */
   inputs?: Input[];
+  /** Inside a measured window: input takes no path whose own cost differs between runs (Android: no Maestro). */
+  timed?: boolean;
 };
 
 export async function launch(state: FlowState): Promise<Launched> {
@@ -61,7 +63,7 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
       const input = sent[next++];
       if (input) Object.assign(input, { start, done: at });
     };
-    if (batch.length) await act(() => state.device.input(state.appId, batch, state.alerts, done));
+    if (batch.length) await act(() => state.device.input(state.appId, batch, state.alerts, done, state.timed));
     state.inputs?.push(...sent);
     batch = [];
   };

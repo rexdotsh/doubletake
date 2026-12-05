@@ -51,7 +51,9 @@ export function parseTree(tree: unknown, springboard: number | undefined): { sys
  * own text) is the same element, not another one.
  */
 export function find(elements: readonly Element[], target: Exclude<Target, string>): Element[] {
-  const hit = (e: Element) => ('id' in target ? e.id === target.id : e.label === target.label);
+  // An Android resource id also matches by its name alone (`title` for `android:id/title`), as Maestro's does.
+  const hit = (e: Element) =>
+    'id' in target ? e.id === target.id || e.id.endsWith(`:id/${target.id}`) : e.label === target.label;
   const insideHit = (e: Element): boolean => {
     for (
       let up = e.parent === undefined ? undefined : elements[e.parent];

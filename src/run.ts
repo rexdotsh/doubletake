@@ -437,8 +437,9 @@ async function windowRun(
   await ctx.profile?.start(state, false);
   const start = Date.now();
   state.since = start + ctx.offset;
+  state.timed = true;
   if (c.idle) await sleep(ms(c.idle));
-  else await runSteps(c.run ?? [], state);
+  else await runSteps(c.run ?? [], state).finally(() => (state.timed = false));
   const end = Date.now();
   state.inputs = undefined;
   await ctx.profile?.stop(state);

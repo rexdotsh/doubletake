@@ -1,8 +1,8 @@
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Element } from './axe.ts';
-import { type Device, type Point, type Recording, Refusal, isPoint, logTap } from './device.ts';
+import { type Element, find } from './axe.ts';
+import { type Device, type Point, type Recording, Refusal, type Target, isPoint, logTap } from './device.ts';
 import { parseSdkLine } from './events.ts';
 import { maestroCommands, maestroInline } from './maestro.ts';
 import { frameClock } from './mp4.ts';
@@ -67,6 +67,13 @@ export function parseUiDump(xml: string): Element[] {
     if (m[2] !== '/') parents.push(elements.length - 1);
   }
   return elements;
+}
+
+/** The whole XML document in a dump's output; undefined when there is none (the screen never went idle). */
+export function dumpXml(out: string): string | undefined {
+  const from = out.indexOf('<?xml');
+  const to = out.lastIndexOf('</hierarchy>');
+  return from >= 0 && to > from ? out.slice(from, to + '</hierarchy>'.length) : undefined;
 }
 
 /** Frames in histogram buckets at or above this count as long. */
@@ -185,6 +192,26 @@ export function verifiedStart(launch: {
   return { bootStart: start };
 }
 
+const DUMP_SECONDS = 3;
+
+/** Whether any of an element lies on the screen (a node scrolled off has empty or inverted bounds). */
+export const visible = (e: Element, screen: { w: number; h: number }) =>
+  e.frame.w > 0 &&
+  e.frame.h > 0 &&
+  e.frame.x < screen.w &&
+  e.frame.y < screen.h &&
+  e.frame.x + e.frame.w > 0 &&
+  e.frame.y + e.frame.h > 0;
+
+const inside = (v: number, size: number) => Math.min(size - 1, Math.max(0, Math.round(v)));
+
+/** The centre of the part of an element on the screen, in whole pixels inside it. */
+export function centre(e: Element, screen: { w: number; h: number }): [number, number] {
+  const [x1, y1] = [Math.max(0, e.frame.x), Math.max(0, e.frame.y)];
+  const [x2, y2] = [Math.min(screen.w, e.frame.x + e.frame.w), Math.min(screen.h, e.frame.y + e.frame.h)];
+  return [inside((x1 + x2) / 2, screen.w), inside((y1 + y2) / 2, screen.h)];
+}
+
 /** "0:01.23" (toybox ps TIME+) to ms. */
 function timePlus(text: string): number {
   const parts = text.trim().split(':').map(Number);
@@ -236,9 +263,58 @@ function device(
     components.set(pkg, resolved);
     return resolved;
   };
+  // `wm size` prints the physical size, then an override when one is set: the display draws at the last.
   const screen = async () => {
-    const [w, h] = (/(\d+)x(\d+)/.exec(await shell('wm size'))?.slice(1) ?? ['1080', '2400']).map(Number);
+    const [w, h] = ([...(await shell('wm size')).matchAll(/(\d+)x(\d+)/g)].at(-1)?.slice(1) ?? ['1080', '2400']).map(
+      Number,
+    );
     return { w: w ?? 1080, h: h ?? 2400 };
+  };
+
+  // Apps whose screen did not go idle for uiautomator since their last launch: their element taps go to Maestro.
+  const restless = new Set<string>();
+  /**
+   * An element's centre in pixels, clamped into the screen, from `uiautomator dump`, waiting up to 10 s in all for
+   * it to appear; `busy` when the screen never went idle for uiautomator.
+   */
+  const element = async (
+    pkg: string,
+    target: Target,
+    size: { w: number; h: number },
+  ): Promise<[number, number] | 'busy'> => {
+    const t = typeof target === 'string' ? { label: target } : target;
+    const deadline = Date.now() + 10_000;
+    const file = '/data/local/tmp/doubletake-ui.xml';
+    let found: Element[] = [];
+    for (let left = deadline - Date.now(); left > 0; left = deadline - Date.now()) {
+      // uiautomator waits up to 10 s for an idle screen; a settled one dumps in about 2 s. Through a file:
+      // `dump /dev/tty` prints nothing over a non-interactive adb shell.
+      const seconds = Math.max(1, Math.min(DUMP_SECONDS, Math.floor(left / 1000)));
+      const out = await shell(
+        `rm -f ${file}; timeout ${seconds} uiautomator dump ${file} >/dev/null 2>&1; echo "dump-exit $?"; cat ${file} 2>/dev/null; rm -f ${file}`,
+      );
+      const xml = dumpXml(out);
+      if (!xml) {
+        // timeout's 124: still waiting for an idle screen. Anything else (a null root node mid-transition) retries.
+        if (/dump-exit 124/.test(out)) {
+          restless.add(pkg);
+          return 'busy';
+        }
+        await sleep(250);
+        continue;
+      }
+      found = find(parseUiDump(xml), t).filter((e) => visible(e, size));
+      if (found.length > 1 && t.index === undefined)
+        throw new Error(
+          `${'id' in t ? `id ${t.id}` : `label ${t.label}`}: ${found.length} matches; pick one with index (0 is the first, top to bottom, then left to right)`,
+        );
+      const hit = found[t.index ?? 0];
+      if (hit) return centre(hit, size);
+      await sleep(250);
+    }
+    throw new Error(
+      `${'id' in t ? `id ${t.id}` : `label ${t.label}`}: ${found.length} match(es)${t.index === undefined ? '' : `, no index ${t.index}`} within 10 s`,
+    );
   };
 
   return {
@@ -270,9 +346,11 @@ function device(
       return (await shell(`pm path ${pkg} || true`)).includes('package:');
     },
     async terminate(pkg) {
+      restless.delete(pkg);
       await shell(`am force-stop ${pkg}`);
     },
     async launch(pkg) {
+      restless.delete(pkg);
       const before = Date.now();
       // The boot clock (/proc/uptime) on both sides of the launch command: the window its process must start in.
       const out = await shell(`cat /proc/uptime; am start -W -n ${await component(pkg)}; cat /proc/uptime`);
@@ -441,22 +519,38 @@ function device(
         },
       };
     },
-    async input(pkg, actions, _alerts, sent) {
+    async input(pkg, actions, _alerts, sent, timed) {
       const { w, h } = await screen();
       const dp = Number(/(\d+)\s*$/.exec((await shell('wm density')).trim())?.[1] ?? 160) / 160;
       const px = (at: Point): [number, number] =>
         Array.isArray(at) ? [at[0] * w, at[1] * h] : [at.points[0] * dp, at.points[1] * dp];
-      // A tap on an element needs Maestro (adb has no selector); then the whole batch goes through it.
-      if (actions.some((a) => 'tap' in a && !isPoint(a.tap)))
-        return maestroInline(serial, pkg, maestroCommands(actions, px));
       const xy = (at: Point) => px(at).map(Math.round).join(' ');
       for (const a of actions) {
-        const start = Date.now();
+        let start = Date.now();
         if ('swipe' in a) await shell(`input swipe ${xy(a.swipe.from)} ${xy(a.swipe.to)} ${a.swipe.duration}`);
         else if (isPoint(a.tap)) await shell(`input tap ${xy(a.tap)}`);
+        else {
+          // A timed window taps through adb only, the same way every run: Maestro's start-up would be timed.
+          const at = !timed && restless.has(pkg) ? 'busy' : await element(pkg, a.tap, { w, h });
+          if (at === 'busy') {
+            if (timed)
+              throw new Refusal(
+                'NoIdleScreen',
+                'a timed element tap needs a screen uiautomator can read, and this one never went idle: tap a point, or keep the element tap in setup',
+              );
+            // Maestro picks among several matches by its own rule: an indexed target would mean another element.
+            if (typeof a.tap !== 'string' && a.tap.index !== undefined)
+              throw new Error(
+                'an element tap with index cannot fall back to Maestro (the screen never went idle for uiautomator): tap a point, or an unambiguous label or id',
+              );
+            await maestroInline(serial, pkg, maestroCommands([a], px));
+            continue;
+          }
+          start = Date.now();
+          await shell(`input tap ${at.join(' ')}`);
+        }
         sent?.(start, Date.now());
       }
-      return undefined;
     },
   };
 }

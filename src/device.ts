@@ -95,15 +95,17 @@ export interface Device {
   /** UI frames since the last reset, where the platform reports them. */
   frames?: { reset(appId: string): Promise<void>; read(appId: string): Promise<Frames> };
   /**
-   * Taps and swipes in order: AXe on the iOS Simulator, adb on Android (Maestro for a tap on an element).
-   * `alerts`: system prompt buttons to tap first when a prompt covers the app (iOS). `sent` is called as each
-   * action's own command returns, with when it began and returned (host clock), where actions go one command each.
+   * Taps and swipes in order: AXe on the iOS Simulator, adb on Android (an element through `uiautomator dump`; in
+   * untimed steps, Maestro when the screen never goes idle). `alerts`: system prompt buttons to tap first when a
+   * prompt covers the app (iOS). `sent` is called as each action's own command returns, with when it began and
+   * returned (host clock), where actions go one command each. `timed`: inside a measured window.
    */
   input(
     appId: string,
     actions: readonly Action[],
     alerts?: readonly string[],
     sent?: (start: number, done: number) => void,
+    timed?: boolean,
   ): Promise<void>;
   /**
    * Starts recording touch-downs and the app's frames for tap latency (Android: a Perfetto trace), untimed, right
