@@ -19,6 +19,7 @@ import {
 } from './interaction.ts';
 import { phaseMetric, phaseRefusal, phasesOf } from './timeline.ts';
 import { sleep } from './sh.ts';
+import { get } from './util.ts';
 import {
   type Region,
   type Transition,
@@ -37,7 +38,18 @@ export class RecorderStuck extends Error {}
  * A run's recording, if filmed, and when its action began (host clock); `taps`: touch-downs to time on the
  * recording, or `responses` already timed from a trace.
  */
-type Filmed = { recording?: Recording; action: number; probe?: ProbeDetail; taps?: Tap[]; responses?: Response[] };
+type Filmed = {
+  recording?: Recording;
+  action: number;
+  window: { from: number; to: number };
+  threads?: { from: number; to: number };
+  clock?: number;
+  probe?: ProbeDetail;
+  taps?: Tap[];
+  responses?: TimedResponse[];
+};
+/** A tap's response and its touch-down, host clock. */
+type TimedResponse = Response & { at: number };
 /** What a run started that must stop even when the run fails. */
 type Filming = { recording?: Recording; trace?: { stop(): Promise<unknown> } };
 /** A measured window and the start of the app process in it, device clock. */
@@ -50,8 +62,18 @@ export type RunResult = {
   video?: { file: string; first: number; seconds: number; events?: Transition['events'] };
   /** What the app's probe saw in the window: renders by component, requests. */
   probe?: ProbeDetail;
-  /** Each tap's response, ms from its touch-down, when the case measures taps. */
-  taps?: Response[];
+  /** Each tap's response, ms from its touch-down (`at`, host clock), when the case measures taps. */
+  taps?: TimedResponse[];
+  /** The measured window, host clock (ms since the epoch); for a launch, from the process start. */
+  window?: { from: number; to: number };
+  /** Device clock minus host clock, ms, for this run's block. */
+  offset?: number;
+  /** The Android input trace this run recorded, kept for `doubletake open` (relative to the experiment). */
+  trace?: string;
+  /** When the per-thread CPU reads were taken (host clock): the span `cpu.js` and the like cover. */
+  threads?: { from: number; to: number };
+  /** Device CLOCK_MONOTONIC minus the device's wall clock, ms, from the run's input trace. */
+  clock?: number;
 };
 
 export type RunContext = {
@@ -64,6 +86,8 @@ export type RunContext = {
   dir: string;
   /** Where this run's video goes, when the run is filmed. */
   video?: string;
+  /** Where this run keeps its input trace, when it records one. */
+  trace?: string;
   /** The app's probe, when the case declares probe metrics. */
   probe?: ProbeSession;
   /** Profilers around the window (`--profile`): only in untimed blocks. */
@@ -244,7 +268,7 @@ async function tapsOnVideo(
   ignore: readonly Region[] | undefined,
   values: RunValues,
   refused: Record<string, string>,
-): Promise<Response[] | undefined> {
+): Promise<TimedResponse[] | undefined> {
   const startedAt = recording.startedAt;
   if (startedAt === undefined) throw new Error('tap latency from a recording needs its start clock');
   const { frames, times } = await decodeTimed(file);
@@ -257,7 +281,7 @@ async function tapsOnVideo(
       ),
     values,
     refused,
-  );
+  )?.map((r, k) => Object.assign(r, { at: get(taps, k).at }));
 }
 
 function tapMetrics(measure: () => Response[], values: RunValues, refused: Record<string, string>) {
@@ -353,7 +377,7 @@ async function launchRun(
   addSdk(values, refused, ctx, { from: start, to: end, launched: start, pid: launched.pid });
   refuse(refused, UI_FRAME_METRICS, 'NotForCase: UI frame counts are for run cases');
   if (declares(c, ['memory.growth'])) refused['memory.growth'] = 'NotForCase: memory growth is for run and idle cases';
-  return { recording, action: launched.t0 };
+  return { recording, action: launched.t0, window: { from: launched.t0, to: end - ctx.offset } };
 }
 
 /** A run or idle case: untimed setup, then the timed steps (or the idle wait) between two CPU readings. */
@@ -376,11 +400,14 @@ async function windowRun(
   if (recording) await sleep(1000);
   // Thread reads stay outside the probe's and the frame counters' spans, which other metrics are measured over;
   // the probe's own calls to the app then fall inside the thread window, alike on both sides.
-  const threads = declared(c, THREAD_METRICS);
-  const threadsBefore = threads.length ? await device.threads(pid) : [];
+  // The input trace starts before and stops after the thread reads, so its start-up and its shutdown (a status bar
+  // redraw, perfetto writing, a file pull) stay outside every measured span.
   const tapping = declares(c, INTERACTION_METRICS);
   const trace = tapping ? await traceInput(device, pid, refused) : undefined;
   filming.trace = trace;
+  const threads = declared(c, THREAD_METRICS);
+  const threadsFrom = Date.now();
+  const threadsBefore = threads.length ? await device.threads(pid) : [];
   const inputs: Input[] = [];
   if (tapping) state.inputs = inputs;
   const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
@@ -402,19 +429,21 @@ async function windowRun(
   const readAt = Date.now();
   const frames = await device.frames?.read(appId);
   const framesTo = (readAt + Date.now()) / 2;
-  const traced = await trace?.stop();
-  filming.trace = undefined;
-  const timed = traced
-    ? tapMetrics(
-        () => responses(tapDowns(traced.downs, inputs, end + ctx.offset + traced.realtime), traced.frames),
-        values,
-        refused,
-      )
-    : undefined;
   const span = { from: start + ctx.offset, to: end + ctx.offset };
   const probed = probe?.ok ? await probeCall(() => ctx.probe?.read(span), refused) : undefined;
   if (threads.length)
     addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(pid), threadsBefore));
+  const threadsTo = Date.now();
+  const traced = await trace?.stop(ctx.trace);
+  filming.trace = undefined;
+  let downs: Tap[] = [];
+  const timed = traced
+    ? tapMetrics(
+        () => responses((downs = tapDowns(traced.downs, inputs, end + ctx.offset + traced.realtime)), traced.frames),
+        values,
+        refused,
+      )?.map((r, k) => Object.assign(r, { at: get(downs, k).at - traced.realtime - ctx.offset }))
+    : undefined;
   if (probed?.value) {
     const got = probed.value;
     for (const [m, v] of Object.entries(probeValues(got.detail))) if (!got.refused[m]) values[m] = v;
@@ -466,7 +495,16 @@ async function windowRun(
       refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
     }
   }
-  return { recording, action: start, probe: probed?.value?.detail, taps, responses: timed };
+  return {
+    recording,
+    action: start,
+    window: { from: start, to: end },
+    threads: threads.length ? { from: threadsFrom, to: threadsTo } : undefined,
+    clock: traced?.realtime,
+    probe: probed?.value?.detail,
+    taps,
+    responses: timed,
+  };
 }
 
 /** Starts the device's input trace, if it has one; a platform that cannot trace refuses the tap metrics. */
@@ -524,9 +562,19 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
       });
     throw error;
   }
-  const { recording, action, probe, taps, responses: traced } = outcome;
+  const { recording, action, probe, taps, responses: traced, window, threads, clock } = outcome;
   const shot = recording
     ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps)
     : undefined;
-  return { values, refused, video: shot?.video, probe, taps: traced ?? shot?.taps };
+  return {
+    values,
+    refused,
+    video: shot?.video,
+    probe,
+    taps: traced ?? shot?.taps,
+    window,
+    threads,
+    clock,
+    offset: ctx.offset,
+  };
 }

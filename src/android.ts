@@ -253,7 +253,7 @@ function device(
       const tracer = /^\s*(\d+)\s*$/m.exec(out)?.[1];
       if (!tracer) throw new Error(`perfetto did not start: ${out.trim()}`);
       return {
-        async stop() {
+        async stop(keep) {
           // FrameTimeline writes a frame once a later composition retires its present fence: redraw the status bar's
           // demo clock (prepare's 12:00) so the last tap's frames reach the trace. SIGTERM then makes perfetto write
           // the trace; wait for it to exit, at most 10 s.
@@ -263,7 +263,7 @@ function device(
           if (left.includes('running')) throw new Error('perfetto did not finish its trace within 10 s');
           const dir = await mkdtemp(join(tmpdir(), 'doubletake-'));
           try {
-            const local = join(dir, 'input.pftrace');
+            const local = keep ?? join(dir, 'input.pftrace');
             await adb('pull', remote, local);
             return parseInputTrace(await readFile(local), pid);
           } finally {

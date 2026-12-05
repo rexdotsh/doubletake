@@ -91,7 +91,7 @@ export interface Device {
    * Starts recording touch-downs and the app's frames for tap latency (Android: a Perfetto trace), untimed, right
    * before a window; `stop` ends it after the window. Without it, tap latency comes from the log and a recording.
    */
-  traceInput?(pid: number): Promise<{ stop(): Promise<InputTrace> }>;
+  traceInput?(pid: number): Promise<{ stop(keep?: string): Promise<InputTrace> }>;
   /** Reads what input needs (the screen's geometry) at an untimed moment, right before a timed window. */
   prepareInput?(): Promise<void>;
 }

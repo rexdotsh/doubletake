@@ -256,6 +256,7 @@ doubletake check <file> --head <app>                # each case once: does it wo
 doubletake bundle <js> <map> [<base js> <base map>]  # what a Metro bundle ships, by package; with a base, the change
 doubletake report [exp|latest] [--format text|md|json] [--comment <pr> [--repo owner/name]]
 doubletake timeline [exp|latest] [--case name] [--format text|json] [--out dir]  # launch timelines and SVGs
+doubletake open [exp|latest] [--out file]           # one Perfetto trace of the experiment, for ui.perfetto.dev
 doubletake status
 doubletake mcp                                      # the same commands as MCP tools (stdio)
 ```
@@ -270,9 +271,10 @@ Exit codes: 0 done, 1 error, 4 a primary or a whole case was refused (a busy hos
 - `--side-by-side` (iOS) installs both builds as copies under `<bundle id>.doubletakebase` and `.doubletakehead`, ad-hoc signed without entitlements; both copies are uninstalled first, so each experiment starts from empty containers, and no block reinstalls. Apps with extensions and benches with deep links are refused (both copies claim the same URL schemes).
 - `--video <case>` films one more run per side after the pairs (never a timed one) and puts them side by side with a shared timer.
 - `--profile` records profiles in extra pairs after the timed ones: see [Profiles](#profiles).
+- `open` writes `timeline.pftrace` in the experiment: a track per block (case, pair, side) with the block, each run (every value it measured as an argument), its marks and the phases between them, each tap from touch-down to its first change and to settle, and `cpu.*` over each run as a share of one core. Android tap cases keep each run's Perfetto input and frame trace (`traces/`); `open` appends them, so the app's real frames and input events sit under doubletake's tracks on one clock (the device's wall clock, through the traces' clock snapshots). Runs from before `open` existed carry no times and are left out.
 - `report --format md` is the PR card; `--comment <pr>` posts it with `gh pr comment`, attaching the video.
 
-Experiments live in `~/.doubletake/experiments/<id>/`: `result.json` (strobe-shaped: `id`, `kind`, `variants`, `series[].primary` with `verdict_kind`, `lo`, `hi`, `needed_pairs`), `runs.ndjson` (every run, warm-ups included), `blocks.ndjson` (other processes' CPU during each measured block, failed ones included: mean and busiest 5 s, each with the three programs that used the most in it, in cores) and videos.
+Experiments live in `~/.doubletake/experiments/<id>/`: `result.json` (strobe-shaped: `id`, `kind`, `variants`, `series[].primary` with `verdict_kind`, `lo`, `hi`, `needed_pairs`), `runs.ndjson` (every run, warm-ups included), `blocks.ndjson` (other processes' CPU during each measured block, failed ones included: mean and busiest 5 s, each with the three programs that used the most in it, in cores, and when the block started and ended), videos and Android input traces.
 
 ## Where it fits
 
