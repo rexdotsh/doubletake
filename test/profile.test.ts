@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { validate } from '../src/bench.ts';
 import { Refusal } from '../src/device.ts';
-import { type Recorder, androidReadCommand, background, simpleperfCommand } from '../src/profile/capture.ts';
+import {
+  type Recorder,
+  androidReadCommand,
+  background,
+  simpleperfCommand,
+  timelineSamples,
+} from '../src/profile/capture.ts';
 import { run } from '../src/sh.ts';
 import { hooks, symbolFiles } from '../src/profile/session.ts';
 import { called, diffProfiles } from '../src/profile/diff.ts';
@@ -532,6 +538,33 @@ test("simpleperf's start prints only its pid, and cleanup kills it only while th
     ).toContain('did not start');
   } finally {
     for (const o of others) o.kill('SIGKILL');
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/** Android 12's simpleperf: report-sample has no --include-pid. */
+const oldSimpleperf = (cmd: string) =>
+  cmd.includes('--include-pid')
+    ? Promise.reject(new Error('simpleperf E: unknown option --include-pid'))
+    : Promise.resolve('');
+
+test('a simpleperf without --include-pid (Android 12) keeps the profile; only its timeline samples are left out', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'doubletake-timeline-'));
+  try {
+    const raw = join(dir, 'p0-head-native');
+    const f = { remote: '/data/local/tmp/x.data', raw, pid: 42, appId: 'dev.app' };
+    expect(await timelineSamples(oldSimpleperf, () => Promise.resolve(), f)).toBe(false);
+    expect(await readFile(`${raw}.json`, 'utf8').catch(() => 'none')).toBe('none');
+    const pulled: string[] = [];
+    const ok = await timelineSamples(
+      () => Promise.resolve(''),
+      (from, to) => Promise.resolve(void pulled.push(`${from} ${to}`)),
+      f,
+    );
+    expect(ok).toBe(true);
+    expect(pulled).toEqual([`/data/local/tmp/x.data.pid.txt ${raw}.timeline.txt`]);
+    expect(JSON.parse(await readFile(`${raw}.json`, 'utf8'))).toEqual({ pid: 42, app: 'dev.app', clock: 'realtime' });
+  } finally {
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -75,7 +75,7 @@ export function simpleperfCommand(appId: string, dir: string, nonce: string) {
   return {
     files,
     start: `simpleperf record --app ${appId} -e cpu-clock -f 1000 --call-graph fp --clockid realtime -o ${files.data} >${files.log} 2>&1 & echo $! >${files.pid}; echo $!; wait`,
-    kill: `p=$(cat ${files.pid} 2>/dev/null); [ -n "$p" ] && tr '\\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -q -F -- ${files.data} && kill -9 $p 2>/dev/null; rm -f ${files.data} ${files.data}.txt ${files.pid} ${files.log}`,
+    kill: `p=$(cat ${files.pid} 2>/dev/null); [ -n "$p" ] && tr '\\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -q -F -- ${files.data} && kill -9 $p 2>/dev/null; rm -f ${files.data} ${files.data}.txt ${files.data}.pid.txt ${files.pid} ${files.log}`,
   };
 }
 
@@ -83,6 +83,29 @@ async function ended(child: ChildProcess, exited: Promise<void>, ms: number, wha
   if (await Promise.race([exited.then(() => true), sleep(ms).then(() => false)])) return;
   await stop(child, 'SIGKILL');
   throw new Error(`${what} did not finish within ${ms / 1000} s`);
+}
+
+/**
+ * For `doubletake open`: the launched process's samples alone (`--app` also samples the app's other processes,
+ * whose threads would otherwise be drawn under it), on the device's wall clock, as `<raw>.timeline.txt` with
+ * `<raw>.json`. An older simpleperf without `--include-pid` (Android 12) leaves them out: false, and the profile
+ * itself stands; `open` then lists it as not placeable.
+ */
+export async function timelineSamples(
+  shell: (cmd: string) => Promise<string>,
+  pull: (from: string, to: string) => Promise<void>,
+  f: { remote: string; raw: string; pid: number; appId: string },
+): Promise<boolean> {
+  try {
+    await shell(
+      `simpleperf report-sample --show-callchain --include-pid ${f.pid} -i ${f.remote} -o ${f.remote}.pid.txt`,
+    );
+    await pull(`${f.remote}.pid.txt`, `${f.raw}.timeline.txt`);
+  } catch {
+    return false;
+  }
+  await writeFile(`${f.raw}.json`, `${JSON.stringify({ pid: f.pid, app: f.appId, clock: 'realtime' })}\n`);
+  return true;
 }
 
 let sessions = 0;
@@ -126,14 +149,14 @@ export function simpleperf(serial: string, appId: string): Recorder {
       await shell(`simpleperf report-sample --show-callchain -i ${remote} -o ${remote}.txt`);
       await run('adb', ['-s', serial, 'pull', remote, `${raw}.data`]);
       await run('adb', ['-s', serial, 'pull', `${remote}.txt`, `${raw}.txt`]);
-      // For `doubletake open`: the launched process's samples alone (`--app` also samples the app's other
-      // processes, whose threads would otherwise be drawn under it), on the device's wall clock.
       const pid = state.launched?.pid;
-      if (pid) {
-        await shell(`simpleperf report-sample --show-callchain --include-pid ${pid} -i ${remote} -o ${remote}.txt`);
-        await run('adb', ['-s', serial, 'pull', `${remote}.txt`, `${raw}.timeline.txt`]);
-        await writeFile(`${raw}.json`, `${JSON.stringify({ pid, app: appId, clock: 'realtime' })}\n`);
-      }
+      if (pid)
+        await timelineSamples(shell, (from, to) => run('adb', ['-s', serial, 'pull', from, to]).then(() => undefined), {
+          remote,
+          raw,
+          pid,
+          appId,
+        });
       await kill();
       const text = await readFile(`${raw}.txt`, 'utf8');
       return parseSimpleperf(text);
