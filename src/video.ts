@@ -37,7 +37,7 @@ export async function sideBySide(left: Clip, right: Clip, out: string): Promise<
   const encoders = (await run(ffmpeg, ['-hide_banner', '-encoders'], { check: false })).stdout;
   const codec = encoders.includes('h264_videotoolbox')
     ? ['-c:v', 'h264_videotoolbox', '-q:v', '50', '-allow_sw', '1']
-    : ['-c:v', 'libx264', '-crf', '23'];
+    : undefined;
   const fontfile = filters.includes('drawtext') ? await font() : undefined;
   const length = Math.max(left.seconds - left.start, right.seconds - right.start) + 0.5;
   const side = (i: number, clip: Clip) => {
@@ -50,28 +50,39 @@ export async function sideBySide(left: Clip, right: Clip, out: string): Promise<
     ? `,pad=iw:ih+80:0:0:color=black,drawtext=fontfile=${fontfile}:text='t = %{eif\\:trunc(t)\\:d}.%{eif\\:trunc(mod(t\\,1)*100)\\:d\\:2} s':fontcolor=white:fontsize=40:x=(w-tw)/2:y=h-62`
     : '';
   const graph = `${side(0, left)};${side(1, right)};[s0][s1]hstack=inputs=2${timer}[v]`;
-  await run(ffmpeg, [
-    '-y',
-    '-loglevel',
-    'error',
-    // As in decoding: each frame at its presentation time, so trims line up with the measured `start`.
-    '-fflags',
-    '+igndts',
-    '-i',
-    left.file,
-    '-fflags',
-    '+igndts',
-    '-i',
-    right.file,
-    '-filter_complex',
-    graph,
-    '-map',
-    '[v]',
-    ...codec,
-    '-pix_fmt',
-    'yuv420p',
-    '-movflags',
-    '+faststart',
-    out,
-  ]);
+  const encode = (codecArgs: string[]) =>
+    run(
+      ffmpeg,
+      [
+        '-y',
+        '-loglevel',
+        'error',
+        // As in decoding: each frame at its presentation time, so trims line up with the measured `start`.
+        '-fflags',
+        '+igndts',
+        '-i',
+        left.file,
+        '-fflags',
+        '+igndts',
+        '-i',
+        right.file,
+        '-filter_complex',
+        graph,
+        '-map',
+        '[v]',
+        ...codecArgs,
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        out,
+      ],
+      { check: false },
+    );
+  const x264 = ['-c:v', 'libx264', '-crf', '23'];
+  // VideoToolbox can be listed yet refuse these options (Intel builds reject -q:v): fall back to libx264 once.
+  let result = await encode(codec ?? x264);
+  if (result.code !== 0 && codec) result = await encode(x264);
+  if (result.code !== 0)
+    throw new Error(`ffmpeg side-by-side failed: ${result.stderr.trim().split('\n').slice(-3).join(' ')}`);
 }
