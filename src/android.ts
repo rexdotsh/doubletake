@@ -94,19 +94,40 @@ export function parseGfxinfo(out: string): { total: number; janky: number; p90: 
   };
 }
 
+// The API levels whose `dumpsys display` reports these fields: a missing field there is unreadable, not absent.
+const ARR_API = 36;
+const REFRESH_RATES_API = 34;
+const toHz = (v: string) => Math.round(Number(v) * 100) / 100;
+
 /**
  * The default display's refresh period (ms), when it cannot change during a run: the display supports exactly one
- * refresh rate (the emulator). A multi-rate display is refused: a mode switch (a touch boost, a battery saver cap)
- * would change the period mid-run, and no trace says when.
+ * refresh rate (the emulator). A multi-rate display is refused: a mode switch (a touch boost, a battery saver cap) or
+ * Adaptive Refresh Rate within one mode would change the period mid-run, and no trace says when.
  */
-export function refreshPeriod(display: string): number | string {
+export function refreshPeriod(display: string, api: number): number | string {
   // The first display's info line lists every mode it supports, each with its fps.
   const info = /DisplayDeviceInfo\{[^\n]*/.exec(display)?.[0] ?? '';
-  const rates = [...new Set([...info.matchAll(/\bfps=([\d.]+)/g)].map((m) => Math.round(Number(m[1]) * 100) / 100))];
+  const rates = [...new Set([...info.matchAll(/\bfps=([\d.]+)/g)].map((m) => toHz(m[1] ?? '')))];
   const [only] = rates;
   if (!only) return 'the display lists no refresh rates (dumpsys display)';
-  if (rates.length === 1) return 1000 / only;
-  return `the display supports ${rates.join(', ')} Hz: hitches need a single-rate display until the period in effect can be verified`;
+  if (rates.length > 1)
+    return `the display supports ${rates.join(', ')} Hz: hitches need a single-rate display until the period in effect can be verified`;
+  const arr = /\bhasArrSupport (true|false)\b/.exec(info)?.[1];
+  if (arr === 'true') return 'the display has Adaptive Refresh Rate: its period can change within one mode';
+  if (arr === undefined && api >= ARR_API)
+    return `dumpsys display did not say whether the display has Adaptive Refresh Rate (API ${api})`;
+  const listed = /\bsupportedRefreshRates \[([^\]]*)\]/.exec(info)?.[1];
+  const supported = new Set(
+    (listed ?? '')
+      .split(',')
+      .filter((v) => v.trim())
+      .map(toHz),
+  );
+  if (supported.size > 1)
+    return `the display lists refresh rates ${[...supported].join(', ')} Hz: hitches need a single-rate display`;
+  if (listed === undefined && api >= REFRESH_RATES_API)
+    return `dumpsys display did not list the display's supported refresh rates (API ${api})`;
+  return 1000 / only;
 }
 
 /** Parses `dumpsys meminfo <pid>`: TOTAL PSS and TOTAL RSS in KB, as MiB. */
@@ -278,7 +299,7 @@ function device(
     components.set(pkg, resolved);
     return resolved;
   };
-  const refresh = async () => refreshPeriod(await shell('dumpsys display'));
+  const refresh = async () => refreshPeriod(await shell('dumpsys display'), api);
   // `wm size` prints the physical size, then an override when one is set: the display draws at the last.
   const screen = async () => {
     const [w, h] = ([...(await shell('wm size')).matchAll(/(\d+)x(\d+)/g)].at(-1)?.slice(1) ?? ['1080', '2400']).map(

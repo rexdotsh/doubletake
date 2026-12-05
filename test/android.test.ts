@@ -68,13 +68,27 @@ test("a process start counts only inside its launch window, from the package's o
   expect(verifiedStart({ ...launch, ticks: undefined })).toHaveProperty('startRefusal');
 });
 
-const display = (...fps: number[]) =>
-  `Display Devices: size=1\n  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2424, modeId 1, renderFrameRate ${fps[0]}, supportedModes [${fps.map((f, i) => `{id=${i + 1}, width=1080, height=2424, fps=${f}, vsync=${f}, synthetic=false, alternativeRefreshRates=[], supportedHdrTypes=[]}`).join(', ')}], colorMode 0, state ON}\n`;
+const display = (fps: number[], { arr = 'false', supported = fps.join(', ') } = {}) =>
+  `Display Devices: size=1\n  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2424, modeId 1, renderFrameRate ${fps[0]}, hasArrSupport ${arr}, supportedRefreshRates [${supported}], supportedModes [${fps.map((f, i) => `{id=${i + 1}, width=1080, height=2424, fps=${f}, vsync=${f}, synthetic=false, alternativeRefreshRates=[], supportedHdrTypes=[]}`).join(', ')}], colorMode 0, state ON}\n`;
 
-test('the refresh period: one supported rate; a multi-rate display is refused, whatever its settings', () => {
-  // The API 36 emulator: one 60 Hz mode.
-  expect(refreshPeriod(display(60.000004))).toBeCloseTo(16.6667, 3);
+test('the refresh period: one supported rate; multi-rate and adaptive displays refused, and unreadable fields', () => {
+  // The API 36 emulator: one 60 Hz mode, no ARR, one supported rate.
+  expect(refreshPeriod(display([60.000004]), 36)).toBeCloseTo(16.6667, 3);
   // A 60/120 Hz panel: a touch boost or a battery saver cap could change the period mid-run.
-  expect(refreshPeriod(display(60, 120))).toMatch(/supports 60, 120 Hz: hitches need a single-rate display/);
-  expect(refreshPeriod('no displays')).toMatch(/lists no refresh rates/);
+  expect(refreshPeriod(display([60, 120]), 36)).toMatch(/supports 60, 120 Hz: hitches need a single-rate display/);
+  // The reviewer's record: one fps=120 mode, but Adaptive Refresh Rate and three supported rates.
+  expect(refreshPeriod(display([120], { arr: 'true', supported: '60.0, 80.0, 120.0' }), 36)).toMatch(
+    /Adaptive Refresh Rate/,
+  );
+  expect(refreshPeriod(display([120], { supported: '60.0, 80.0, 120.0' }), 36)).toMatch(
+    /lists refresh rates 60, 80, 120/,
+  );
+  // Fields this API reports but the dump lacks: unreadable, refused.
+  const bare = 'DisplayDeviceInfo{"Built-in Screen": supportedModes [{id=1, fps=60.0}], state ON}';
+  expect(refreshPeriod(bare, 36)).toMatch(/did not say whether the display has Adaptive Refresh Rate/);
+  expect(refreshPeriod(bare.replace('supportedModes', 'hasArrSupport false, supportedModes'), 36)).toMatch(
+    /did not list/,
+  );
+  expect(refreshPeriod(bare, 33)).toBeCloseTo(16.6667, 3);
+  expect(refreshPeriod('no displays', 36)).toMatch(/lists no refresh rates/);
 });
