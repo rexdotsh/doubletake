@@ -74,7 +74,7 @@ export function simpleperfCommand(appId: string, dir: string, nonce: string) {
   const files = { data: `${stem}.data`, pid: `${stem}.pid`, log: `${stem}.log` };
   return {
     files,
-    start: `simpleperf record --app ${appId} -e cpu-clock -f 1000 --call-graph fp -o ${files.data} >${files.log} 2>&1 & echo $! >${files.pid}; echo $!; wait`,
+    start: `simpleperf record --app ${appId} -e cpu-clock -f 1000 --call-graph fp --clockid realtime -o ${files.data} >${files.log} 2>&1 & echo $! >${files.pid}; echo $!; wait`,
     kill: `p=$(cat ${files.pid} 2>/dev/null); [ -n "$p" ] && tr '\\0' ' ' </proc/$p/cmdline 2>/dev/null | grep -q -F -- ${files.data} && kill -9 $p 2>/dev/null; rm -f ${files.data} ${files.data}.txt ${files.pid} ${files.log}`,
   };
 }
@@ -116,7 +116,7 @@ export function simpleperf(serial: string, appId: string): Recorder {
       }
     },
     launched: async () => {},
-    async stop(_state, raw) {
+    async stop(state, raw) {
       if (!session || !cmd) throw new Error('simpleperf was not started');
       const remote = cmd.files.data;
       await shell(`kill -INT ${session.pid} 2>/dev/null || true`);
@@ -127,6 +127,11 @@ export function simpleperf(serial: string, appId: string): Recorder {
       await run('adb', ['-s', serial, 'pull', remote, `${raw}.data`]);
       await run('adb', ['-s', serial, 'pull', `${remote}.txt`, `${raw}.txt`]);
       await kill();
+      // For `doubletake open`: the process the samples are from (their times are the device's wall clock).
+      await writeFile(
+        `${raw}.json`,
+        `${JSON.stringify({ pid: state.launched?.pid, app: appId, clock: 'realtime' })}\n`,
+      );
       const text = await readFile(`${raw}.txt`, 'utf8');
       return parseSimpleperf(text);
     },

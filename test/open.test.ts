@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test';
-import { parseRuns, timelineTrace } from '../src/open.ts';
+import { perfPackets } from '../src/open-perf.ts';
+import { mergeStats, parseRuns, timelineTrace } from '../src/open.ts';
+import { simpleperfSamples } from '../src/profile/native.ts';
 
 /** A minimal protobuf reader: each field's number with its varint value or bytes. */
 function* fields(buf: Uint8Array): Generator<{ n: number; v: number; b?: Uint8Array }> {
@@ -29,6 +31,21 @@ function* fields(buf: Uint8Array): Generator<{ n: number; v: number; b?: Uint8Ar
     } else throw new Error(`wire ${wire}`);
   }
 }
+const venc = (n: number): number[] => {
+  const out: number[] = [];
+  let v = n;
+  while (v >= 128) {
+    out.push((v % 128) | 128);
+    v = Math.floor(v / 128);
+  }
+  out.push(v);
+  return out;
+};
+const int = (field: number, v: number) => [...venc(field * 8), ...venc(v)];
+const msg = (field: number, ...body: number[][]) => {
+  const b = body.flat();
+  return [...venc(field * 8 + 2), ...venc(b.length), ...b];
+};
 const get = (buf: Uint8Array, n: number) => [...fields(buf)].find((f) => f.n === n);
 const name = (buf: Uint8Array, n: number) => new TextDecoder().decode(get(buf, n)?.b);
 
@@ -161,4 +178,112 @@ test('the timeline has a track per block, and its runs, marks, phases, taps and 
   const alone = timelineTrace({ id: 'exp_1', device, variants }, runs.slice(1), [], []);
   expect(packetsOf(alone.trace).some((p) => get(p, 6))).toBe(true);
   expect(eventsOf(alone.trace).every((e) => e.clock === 1)).toBe(true);
+});
+
+test('a capture gone missing still counts toward a wall-clock jump; its run then has no clock to stand on', () => {
+  const jumped = parseRuns(
+    [
+      JSON.stringify({ case: 'a', block: 'p1', role: 'head', values: {}, window: { from: 1, to: 2 }, clock: -500_000 }),
+      JSON.stringify({ case: 'a', block: 'p2', role: 'head', values: {}, window: { from: 3, to: 4 }, clock: -400_000 }),
+      JSON.stringify({ case: 'b', block: 'p1', role: 'head', values: {}, window: { from: 5, to: 6 } }),
+    ].join('\n'),
+  ).map((r, i) => Object.assign(r, { captured: i !== 1 }));
+  expect(timelineTrace({ id: 'exp_1', device, variants }, jumped, [], [new Uint8Array()]).unplaced).toBe(2);
+});
+
+/** A TraceStats: one buffer_stats (1), a writer_stats (18) on buffer (4) 0, chunks_discarded (8), total_buffers (7). */
+const statsOf = (lost: number) => [
+  ...msg(1, int(1, lost)),
+  ...msg(18, int(1, 5), int(4, 0)),
+  ...int(8, lost),
+  ...int(7, 1),
+];
+
+test('two captures’ trace stats merge into one, buffers numbered on, writers pointing at their own buffer', () => {
+  const merged = new Uint8Array(mergeStats([new Uint8Array(statsOf(3)), new Uint8Array(statsOf(0))]));
+  const all = [...fields(merged)];
+  expect(all.filter((f) => f.n === 1)).toHaveLength(2);
+  expect(all.filter((f) => f.n === 18).map((f) => get(f.b ?? new Uint8Array(), 4)?.v)).toEqual([0, 1]);
+  expect(all.find((f) => f.n === 7)?.v).toBe(2);
+  expect(all.find((f) => f.n === 8)?.v).toBe(3);
+});
+
+const SAMPLES = `meta_info:
+  app_type: profileable
+sample:
+  event_type: cpu-clock
+  time: 1796471471122339421
+  event_count: 1000000
+  thread_id: 4706
+  thread_name: RenderThread
+  vaddr_in_file: 95c1e
+  file: /apex/com.android.runtime/lib64/bionic/libc.so
+  symbol: syscall
+  callchain:
+    vaddr_in_file: 1234
+    file: /system/lib64/libhwui.so
+    symbol: android::uirenderer::renderthread::RenderThread::threadLoop()
+sample:
+  event_type: cpu-clock
+  time: 1796471471121000000
+  event_count: 1000000
+  thread_id: 4690
+  thread_name: ubletake.compose
+  vaddr_in_file: 10
+  file: /data/app/base.apk
+  symbol: Home
+  callchain:
+`;
+
+test('simpleperf samples keep their wall-clock time to the microsecond, thread and stack, in time order', () => {
+  const got = simpleperfSamples(SAMPLES);
+  expect(got.map((s) => [s.ms, s.tid, s.thread])).toEqual([
+    [1_796_471_471_121, 4690, 'ubletake.compose'],
+    [1_796_471_471_122.3394, 4706, 'RenderThread'],
+  ]);
+  expect(got[1]?.frames.map((f) => f.name)).toEqual([
+    'syscall',
+    'android::uirenderer::renderthread::RenderThread::threadLoop()',
+  ]);
+});
+
+test('samples become a process tree, interned stacks root first, and PerfSamples on the wall clock', () => {
+  const samples = simpleperfSamples(SAMPLES);
+  const packets = packetsOf(new Uint8Array(perfPackets(samples, 4690, 'dev.app', 0x20000)));
+  expect(packets.every((p) => get(p, 10)?.v === 0x20000)).toBe(true);
+  const interned = get(packets[0] ?? new Uint8Array(), 12)?.b ?? new Uint8Array();
+  expect(get(packets[0] ?? new Uint8Array(), 13)?.v).toBe(1);
+  const nameOf = new Map(
+    [...fields(interned)]
+      .filter((f) => f.n === 5)
+      .map((f) => [get(f.b ?? new Uint8Array(), 1)?.v, name(f.b ?? new Uint8Array(), 2)]),
+  );
+  const frameName = new Map(
+    [...fields(interned)]
+      .filter((f) => f.n === 6)
+      .map((f) => [get(f.b ?? new Uint8Array(), 1)?.v, nameOf.get(get(f.b ?? new Uint8Array(), 2)?.v)]),
+  );
+  const stacks = [...fields(interned)]
+    .filter((f) => f.n === 7)
+    .map((f) => [...fields(f.b ?? new Uint8Array())].filter((g) => g.n === 2).map((g) => frameName.get(g.v)));
+  expect(stacks).toContainEqual(['android::uirenderer::renderthread::RenderThread::threadLoop()', 'syscall']);
+  const tree = get(packets[1] ?? new Uint8Array(), 2)?.b ?? new Uint8Array();
+  const threads = [...fields(tree)]
+    .filter((f) => f.n === 2)
+    .map((f) => [
+      get(f.b ?? new Uint8Array(), 1)?.v,
+      name(f.b ?? new Uint8Array(), 2),
+      get(f.b ?? new Uint8Array(), 3)?.v,
+    ]);
+  expect(threads).toEqual([
+    [4690, 'ubletake.compose', 4690],
+    [4706, 'RenderThread', 4690],
+  ]);
+  const perf = packets
+    .slice(2)
+    .map((p) => ({ ts: get(p, 8)?.v, clock: get(p, 58)?.v, sample: get(p, 66)?.b ?? new Uint8Array() }));
+  expect(perf.map((p) => [p.clock, get(p.sample, 2)?.v, get(p.sample, 3)?.v])).toEqual([
+    [1, 4690, 4690],
+    [1, 4690, 4706],
+  ]);
 });

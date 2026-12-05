@@ -1,6 +1,9 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { Experiment } from './store.ts';
+import { perfPackets } from './open-perf.ts';
+import { type TimedSample, simpleperfSamples } from './profile/native.ts';
+import { bytes, double, int, ns, raw, text } from './proto.ts';
 import { isRecord } from './util.ts';
 
 // One Perfetto trace of an experiment: a track per block with its runs, marks, phases, taps and per-thread CPU,
@@ -17,28 +20,6 @@ const SLICE_BEGIN = 1;
 const SLICE_END = 2;
 const INSTANT = 3;
 const COUNTER = 4;
-
-// BigInt: nanoseconds since the epoch pass 2^53.
-const varint = (n: number | bigint): number[] => {
-  const out: number[] = [];
-  let v = typeof n === 'bigint' ? n : BigInt(Math.max(0, Math.round(n)));
-  while (v >= 128n) {
-    out.push(Number(v % 128n) | 128);
-    v /= 128n;
-  }
-  out.push(Number(v));
-  return out;
-};
-/** Ms to ns, exact to the microsecond. */
-const ns = (ms: number) => BigInt(Math.round(ms * 1000)) * 1000n;
-const int = (field: number, v: number | bigint) => [...varint(field * 8), ...varint(v)];
-const bytes = (field: number, body: readonly number[]) => [...varint(field * 8 + 2), ...varint(body.length), ...body];
-const text = (field: number, s: string) => bytes(field, [...Buffer.from(s)]);
-const double = (field: number, v: number) => {
-  const b = Buffer.alloc(8);
-  b.writeDoubleLE(v);
-  return [...varint(field * 8 + 1), ...b];
-};
 
 /** One annotation on a slice: a number or a string. */
 const annotation = (name: string, v: number | string) =>
@@ -104,6 +85,8 @@ type Run = {
   window?: { from: number; to: number };
   offset?: number;
   clock?: number;
+  /** Whether this run's own capture was found and appended (openExperiment); unset: it was. */
+  captured?: boolean;
   threads?: { from: number; to: number };
   taps?: { at: number; first: number; settle?: number }[];
   trace?: string;
@@ -169,7 +152,7 @@ const WALL_JUMP_MS = 1;
  * packet's own (field 10) and the ones its trace stats name (trace_stats 35, writer_stats 18, sequence_id 1),
  * where Perfetto reads packet loss.
  */
-function resequence(trace: Uint8Array, ids: () => number): Uint8Array {
+function resequence(trace: Uint8Array, ids: () => number, stats: Uint8Array[]): Uint8Array {
   const seen = new Map<number, number>();
   const renumber = (old: number) => {
     const id = seen.get(old) ?? ids();
@@ -194,45 +177,49 @@ function resequence(trace: Uint8Array, ids: () => number): Uint8Array {
       continue;
     }
     const packet = new Uint8Array(rewrite(trace.subarray(f.body, f.end), [], 10));
-    out.push(...bytes(1, rewrite(packet, [35, 18], 1)));
+    const traceStats = [...raw(packet)].find((g) => g.n === 35 && g.wire === 2);
+    // Each capture's buffers are numbered from 0: their stats are merged into one packet (mergeStats).
+    if (traceStats) stats.push(new Uint8Array(rewrite(packet.subarray(traceStats.body, traceStats.end), [18], 1)));
+    else out.push(...bytes(1, [...packet]));
   }
   return new Uint8Array(out);
 }
 
-/** Each field of a message: number, wire type, where it starts and ends, where its body starts, a varint's value. */
-function* raw(
-  buf: Uint8Array,
-): Generator<{ n: number; wire: number; start: number; body: number; end: number; value: number }> {
-  let at = 0;
-  const read = () => {
-    let v = 0;
-    let scale = 1;
-    for (;;) {
-      if (at >= buf.length) throw new Error('a Perfetto trace ends inside a varint: the file is cut short');
-      const b = buf[at++] ?? 0;
-      v += (b & 0x7f) * scale;
-      scale *= 128;
-      if (b < 0x80) return v;
+/** TraceStats fields that count events: summed across captures. Others keep their largest value. */
+const COUNTS = new Set([8, 9, 10, 12, 13, 14]);
+
+/**
+ * One TraceStats from several captures': their buffer_stats (1) one after another, each writer_stats (18) with
+ * its buffer (4) shifted past the earlier captures' buffers, counts summed, total_buffers (7) recounted. Perfetto
+ * numbers buffers from 0 in each TraceStats, so separate ones would overwrite each other's losses.
+ */
+export function mergeStats(captures: readonly Uint8Array[]): number[] {
+  const out: number[] = [];
+  const scalars = new Map<number, number>();
+  let buffers = 0;
+  let histogram = false;
+  for (const stats of captures) {
+    const fields = [...raw(stats)];
+    for (const g of fields) {
+      if (g.n === 1 && g.wire === 2) out.push(...stats.subarray(g.start, g.end));
+      else if (g.n === 18 && g.wire === 2) {
+        const writer = stats.subarray(g.body, g.end);
+        const body: number[] = [];
+        for (const w of raw(writer))
+          body.push(...(w.n === 4 && w.wire === 0 ? int(4, w.value + buffers) : writer.subarray(w.start, w.end)));
+        out.push(...bytes(18, body));
+      } else if (g.n === 17) {
+        if (!histogram) out.push(...stats.subarray(g.start, g.end));
+      } else if (g.wire === 0 && g.n !== 7)
+        scalars.set(
+          g.n,
+          COUNTS.has(g.n) ? (scalars.get(g.n) ?? 0) + g.value : Math.max(scalars.get(g.n) ?? 0, g.value),
+        );
     }
-  };
-  while (at < buf.length) {
-    const start = at;
-    const key = read();
-    const wire = key & 7;
-    const n = Math.floor(key / 8);
-    let value = 0;
-    let body = at;
-    if (wire === 0) value = read();
-    else if (wire === 2) {
-      const length = read();
-      body = at;
-      at += length;
-    } else if (wire === 1) at += 8;
-    else if (wire === 5) at += 4;
-    else throw new Error(`a Perfetto trace has wire type ${wire}`);
-    if (at > buf.length) throw new Error('a Perfetto trace field runs past its end: the file is cut short');
-    yield { n, wire, start, body, end: at, value };
+    histogram ||= fields.some((g) => g.n === 17);
+    buffers += fields.filter((g) => g.n === 1).length;
   }
+  return [...out, ...int(7, buffers), ...[...scalars].flatMap(([n, v]) => int(n, v))];
 }
 
 /**
@@ -245,17 +232,18 @@ export function timelineTrace(
   all: readonly Run[],
   blocks: readonly Block[],
   traces: Uint8Array[],
+  profiles: readonly Profiled[] = [],
 ) {
   let runs = all;
   const label = (role: string) => e.variants.find((v) => v.role === role)?.label ?? role;
   const w = new Writer();
   const first = Math.min(...runs.map((r) => r.window?.from ?? Number.POSITIVE_INFINITY));
   if (!traces.length && Number.isFinite(first)) w.clockSnapshot(first + (runs[0]?.offset ?? 0));
-  // A run without a capture rides on the wall clock: only safe while the captures agree it never jumped. With
-  // no capture appended, nothing maps CLOCK_MONOTONIC: every run is on the wall clock.
-  if (!traces.length) runs = runs.map((r) => Object.assign({}, r, { clock: undefined }));
+  // A run without a capture rides on the wall clock: only safe while every recorded offset (captures kept or
+  // not) agrees it never jumped. A run goes on CLOCK_MONOTONIC only through its own appended capture.
   const clocks = runs.flatMap((r) => (r.clock === undefined ? [] : [r.clock]));
   const jumped = clocks.length > 0 && Math.max(...clocks) - Math.min(...clocks) > WALL_JUMP_MS;
+  runs = runs.map((r) => (traces.length && r.captured !== false ? r : Object.assign({}, r, { clock: undefined })));
   const placed = jumped ? runs.filter((r) => r.clock !== undefined) : runs;
   const root = w.track(`doubletake ${e.id} · ${e.device.name}`);
   const keys = [...new Set(placed.map((r) => `${r.case}\u0000${r.block}\u0000${r.role}`))];
@@ -312,8 +300,17 @@ export function timelineTrace(
   }
   let next = 0x10000;
   const ids = () => next++;
+  const stats: Uint8Array[] = [];
+  const captures = traces.map((t) => resequence(t, ids, stats));
+  const merged = stats.length ? [bytes(1, [...int(10, ids()), ...bytes(35, mergeStats(stats))])] : [];
+  const perf = profiles.map((p) => perfPackets(p.samples, p.pid, p.app, ids()));
   return {
-    trace: Buffer.concat([new Uint8Array(w.out), ...traces.map((t) => resequence(t, ids))]),
+    trace: Buffer.concat([
+      new Uint8Array(w.out),
+      ...captures,
+      ...merged.map((m) => new Uint8Array(m)),
+      ...perf.map((p) => new Uint8Array(p)),
+    ]),
     unplaced: runs.length - placed.length,
   };
 }
@@ -345,8 +342,56 @@ export async function openExperiment(dir: string, e: Experiment) {
     if (t) traces.push(t);
     else missing.push(f);
   }
-  // A run's monotonic placement holds only through its own capture: without it, the run is on the wall clock.
-  const kept = runs.map((r) => (r.trace && !missing.includes(r.trace) ? r : Object.assign(r, { clock: undefined })));
-  const { trace, unplaced } = timelineTrace(e, kept, blocks, traces);
-  return { trace, runs: runs.length - unplaced, unplaced, traces: traces.length, missing };
+  const kept = runs.map((r) => Object.assign(r, { captured: Boolean(r.trace && !missing.includes(r.trace)) }));
+  const { profiles, notes } = await readProfiles(dir, e.device.platform);
+  const { trace, unplaced } = timelineTrace(e, kept, blocks, traces, profiles);
+  return {
+    trace,
+    runs: runs.length - unplaced,
+    unplaced,
+    traces: traces.length,
+    missing,
+    profiles: profiles.length,
+    notes,
+  };
+}
+
+/** A profiled run's simpleperf samples, from its `<raw>.txt` and the `<raw>.json` naming its process. */
+type Profiled = { samples: TimedSample[]; pid: number; app: string };
+
+/**
+ * The --profile runs' native samples: Android simpleperf only (each sample has a time). iOS's `sample` gives a call
+ * tree without times and JS profiles are not placed yet: said, never drawn at a made-up time.
+ */
+async function readProfiles(dir: string, platform: string): Promise<{ profiles: Profiled[]; notes: string[] }> {
+  const root = join(dir, 'profiles');
+  const cases = await readdir(root).catch((): string[] => []);
+  const profiles: Profiled[] = [];
+  let untimed = 0;
+  let js = 0;
+  for (const c of cases) {
+    for (const f of await readdir(join(root, c)).catch((): string[] => [])) {
+      if (/^p\d+-\w+-js\b/.test(f) && !f.endsWith('.json')) js++;
+      if (!/^p\d+-\w+-native\.txt$/.test(f)) continue;
+      const meta: unknown = JSON.parse(
+        await readFile(join(root, c, f.replace(/\.txt$/, '.json')), 'utf8').catch(() => 'null'),
+      );
+      const pid = isRecord(meta) ? num(meta.pid) : undefined;
+      if (platform !== 'android' || !isRecord(meta) || meta.clock !== 'realtime' || pid === undefined) {
+        untimed++;
+        continue;
+      }
+      const samples = simpleperfSamples(await readFile(join(root, c, f), 'utf8'));
+      if (samples.length) profiles.push({ samples, pid, app: str(meta.app) });
+    }
+  }
+  const notes = [
+    ...(untimed
+      ? [
+          `${untimed} native profile${untimed === 1 ? '' : 's'} without sample times (iOS sample, or recorded before open) not on the timeline`,
+        ]
+      : []),
+    ...(js ? [`${js} JS profile file${js === 1 ? '' : 's'} not on the timeline yet`] : []),
+  ];
+  return { profiles, notes };
 }
