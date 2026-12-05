@@ -134,14 +134,18 @@ export function touchDowns(dispatches: readonly number[], inputs: readonly Input
   });
 }
 
-/** Each tap's touch-down from the input trace, in order (the run holds only taps): answered by the next one, the last by `cutoff`. */
-export function tapDowns(downs: readonly number[], inputs: readonly Input[], cutoff: number): Tap[] {
-  if (downs.length !== inputs.length)
+/**
+ * Each tap's touch-down from the input trace (the run holds only taps), answered by the next one, the last by
+ * the window's end. The trace spans more than the timed window: only touch-downs inside [from, to] are its taps.
+ */
+export function tapDowns(downs: readonly number[], inputs: readonly Input[], from: number, to: number): Tap[] {
+  const mine = downs.filter((t) => t >= from && t <= to);
+  if (mine.length !== inputs.length)
     throw new Refusal(
       'InputMismatch',
-      `the input trace has ${downs.length} touch-down${downs.length === 1 ? '' : 's'} for ${inputs.length} tap${inputs.length === 1 ? '' : 's'} sent: something else touched the screen, or the trace lost events`,
+      `the input trace has ${mine.length} touch-down${mine.length === 1 ? '' : 's'} in the window for ${inputs.length} tap${inputs.length === 1 ? '' : 's'} sent: something else touched the screen, or the trace lost events`,
     );
-  return downs.map((at, k) => ({ at, until: downs[k + 1] ?? cutoff }));
+  return mine.map((at, k) => ({ at, until: mine[k + 1] ?? to }));
 }
 
 /**

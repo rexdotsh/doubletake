@@ -164,28 +164,37 @@ const THREAD_CPU = ['cpu.js', 'cpu.ui', 'cpu.gc', 'cpu.render'];
 /** A wall-clock change between captures this large means a run without a capture cannot be placed by its clock. */
 const WALL_JUMP_MS = 1;
 
-/** Renumbers a capture's packet sequences (field 10) through `ids`, so captures appended together never share one. */
+/**
+ * Renumbers a capture's packet sequences through `ids`, so captures appended together never share one: each
+ * packet's own (field 10) and the ones its trace stats name (trace_stats 35, writer_stats 18, sequence_id 1),
+ * where Perfetto reads packet loss.
+ */
 function resequence(trace: Uint8Array, ids: () => number): Uint8Array {
   const seen = new Map<number, number>();
+  const renumber = (old: number) => {
+    const id = seen.get(old) ?? ids();
+    seen.set(old, id);
+    return id;
+  };
+  /** A copy of `buf` with field `n` (a varint) renumbered, or the nested message at `path` rewritten likewise. */
+  const rewrite = (buf: Uint8Array, path: readonly number[], n: number): number[] => {
+    const body: number[] = [];
+    for (const g of raw(buf)) {
+      if (!path.length && g.n === n && g.wire === 0) body.push(...int(n, renumber(g.value)));
+      else if (path.length && g.n === path[0] && g.wire === 2)
+        body.push(...bytes(g.n, rewrite(buf.subarray(g.body, g.end), path.slice(1), n)));
+      else body.push(...buf.subarray(g.start, g.end));
+    }
+    return body;
+  };
   const out: number[] = [];
   for (const f of raw(trace)) {
     if (f.n !== 1 || f.wire !== 2) {
       out.push(...trace.subarray(f.start, f.end));
       continue;
     }
-    const packet = trace.subarray(f.body, f.end);
-    const body: number[] = [];
-    let sequence: number | undefined;
-    for (const g of raw(packet)) {
-      if (g.n === 10 && g.wire === 0) sequence = g.value;
-      else body.push(...packet.subarray(g.start, g.end));
-    }
-    if (sequence !== undefined) {
-      const id = seen.get(sequence) ?? ids();
-      seen.set(sequence, id);
-      body.push(...int(10, id));
-    }
-    out.push(...bytes(1, body));
+    const packet = new Uint8Array(rewrite(trace.subarray(f.body, f.end), [], 10));
+    out.push(...bytes(1, rewrite(packet, [35, 18], 1)));
   }
   return new Uint8Array(out);
 }
@@ -233,15 +242,18 @@ function* raw(
  */
 export function timelineTrace(
   e: Pick<Experiment, 'id' | 'device' | 'variants'>,
-  runs: readonly Run[],
+  all: readonly Run[],
   blocks: readonly Block[],
   traces: Uint8Array[],
 ) {
+  let runs = all;
   const label = (role: string) => e.variants.find((v) => v.role === role)?.label ?? role;
   const w = new Writer();
   const first = Math.min(...runs.map((r) => r.window?.from ?? Number.POSITIVE_INFINITY));
   if (!traces.length && Number.isFinite(first)) w.clockSnapshot(first + (runs[0]?.offset ?? 0));
-  // A run without a capture rides on the wall clock: only safe while the captures agree it never jumped.
+  // A run without a capture rides on the wall clock: only safe while the captures agree it never jumped. With
+  // no capture appended, nothing maps CLOCK_MONOTONIC: every run is on the wall clock.
+  if (!traces.length) runs = runs.map((r) => Object.assign({}, r, { clock: undefined }));
   const clocks = runs.flatMap((r) => (r.clock === undefined ? [] : [r.clock]));
   const jumped = clocks.length > 0 && Math.max(...clocks) - Math.min(...clocks) > WALL_JUMP_MS;
   const placed = jumped ? runs.filter((r) => r.clock !== undefined) : runs;
@@ -333,6 +345,8 @@ export async function openExperiment(dir: string, e: Experiment) {
     if (t) traces.push(t);
     else missing.push(f);
   }
-  const { trace, unplaced } = timelineTrace(e, runs, blocks, traces);
+  // A run's monotonic placement holds only through its own capture: without it, the run is on the wall clock.
+  const kept = runs.map((r) => (r.trace && !missing.includes(r.trace) ? r : Object.assign(r, { clock: undefined })));
+  const { trace, unplaced } = timelineTrace(e, kept, blocks, traces);
   return { trace, runs: runs.length - unplaced, unplaced, traces: traces.length, missing };
 }
