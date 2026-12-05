@@ -252,13 +252,20 @@ export const visible = (e: Element, screen: { w: number; h: number }) =>
   e.frame.x + e.frame.w > 0 &&
   e.frame.y + e.frame.h > 0;
 
-const inside = (v: number, size: number) => Math.min(size - 1, Math.max(0, Math.round(v)));
+/** `v` rounded to a whole pixel of `[from, to)`. */
+const inside = (v: number, from: number, to: number) => Math.min(to - 1, Math.max(from, Math.round(v)));
 
-/** The centre of the part of an element on the screen, in whole pixels inside it. */
+/** The centre of the part of an element on the screen, in whole pixels inside both. */
 export function centre(e: Element, screen: { w: number; h: number }): [number, number] {
   const [x1, y1] = [Math.max(0, e.frame.x), Math.max(0, e.frame.y)];
   const [x2, y2] = [Math.min(screen.w, e.frame.x + e.frame.w), Math.min(screen.h, e.frame.y + e.frame.h)];
-  return [inside((x1 + x2) / 2, screen.w), inside((y1 + y2) / 2, screen.h)];
+  return [inside((x1 + x2) / 2, x1, x2), inside((y1 + y2) / 2, y1, y2)];
+}
+
+/** The display as the dump saw it: `wm size` is the natural orientation, a quarter turn swaps its sides. */
+export function oriented(xml: string, size: { w: number; h: number }): { w: number; h: number } {
+  const rotation = Number(/<hierarchy[^>]*\brotation="(\d)"/.exec(xml)?.[1] ?? 0);
+  return rotation % 2 ? { w: size.h, h: size.w } : size;
 }
 
 /** "0:01.23" (toybox ps TIME+) to ms. */
@@ -353,13 +360,14 @@ function device(
         await sleep(250);
         continue;
       }
-      found = find(parseUiDump(xml), t).filter((e) => visible(e, size));
+      const display = oriented(xml, size);
+      found = find(parseUiDump(xml), t).filter((e) => visible(e, display));
       if (found.length > 1 && t.index === undefined)
         throw new Error(
           `${'id' in t ? `id ${t.id}` : `label ${t.label}`}: ${found.length} matches; pick one with index (0 is the first, top to bottom, then left to right)`,
         );
       const hit = found[t.index ?? 0];
-      if (hit) return centre(hit, size);
+      if (hit) return centre(hit, display);
       await sleep(250);
     }
     throw new Error(

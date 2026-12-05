@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { find } from '../src/axe.ts';
-import { centre, dumpXml, parseUiDump, visible } from '../src/android.ts';
+import { centre, dumpXml, oriented, parseUiDump, visible } from '../src/android.ts';
 
 // Shaped like `uiautomator dump` on a React Native screen: testID is the resource id, an accessibilityLabel the
 // content description.
@@ -53,6 +53,8 @@ test('a node scrolled under the screen edge (inverted bounds) is not on screen; 
   // Rounding never lands on the pixel past the edge.
   const edge = { ...half, frame: { x: 1078, y: 0, w: 3, h: 2 } };
   expect(centre(edge, screen)).toEqual([1079, 1]);
+  // A one-pixel-wide node: rounding stays on the node, not the pixel after it.
+  expect(centre({ ...half, frame: { x: 100, y: 100, w: 1, h: 10 } }, screen)).toEqual([100, 105]);
 });
 
 test('an Android resource id matches by its name alone, as Maestro does', () => {
@@ -60,4 +62,9 @@ test('an Android resource id matches by its name alone, as Maestro does', () => 
   expect(find([e], { id: 'title' })).toHaveLength(1);
   expect(find([e], { id: 'android:id/title' })).toHaveLength(1);
   expect(find([e], { id: 'itle' })).toHaveLength(0);
+});
+
+test('a dump in landscape swaps the natural display size', () => {
+  expect(oriented('<hierarchy rotation="1">', { w: 1080, h: 2424 })).toEqual({ w: 2424, h: 1080 });
+  expect(oriented('<hierarchy rotation="0">', { w: 1080, h: 2424 })).toEqual({ w: 1080, h: 2424 });
 });
