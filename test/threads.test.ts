@@ -58,3 +58,20 @@ test('an unknown thread name is refused with what the app does run, never guesse
 test('iOS has no render thread in the app', () => {
   expect(threadCpu('ios', ['cpu.render'], [t(1, '', 1, true)]).refused['cpu.render']).toStartWith('NotOnThisPlatform:');
 });
+
+test('a JS thread replaced in the window is refused, not read as the replacement alone', () => {
+  const before = [t(1, '', 100, true), t(2, 'mqt_v_js', 500)];
+  const after = [t(1, '', 160, true), t(9, 'mqt_v_js', 40)];
+  expect(threadCpu('android', ['cpu.js'], after, before).refused['cpu.js']).toBe(
+    'ThreadEnded: mqt_v_js (2) ended in the window, so its CPU is lost',
+  );
+});
+
+test('an unreadable lowest id leaves no main thread; a main that changed between the edges is refused', () => {
+  const threads = parseThreadList('9100\t\t\n9101\t20.000\tcom.apple.uikit.eventfetch-thread\n');
+  expect(threads.map((x) => x.main)).toEqual([false]);
+  expect(threadCpu('ios', ['cpu.ui'], threads).refused['cpu.ui']).toBe('NoThread: the main thread could not be read');
+  expect(threadCpu('ios', ['cpu.ui'], [t(5, '', 50, true)], [t(4, '', 10, true)]).refused['cpu.ui']).toStartWith(
+    'NoThread: the main thread could not be read at both edges',
+  );
+});

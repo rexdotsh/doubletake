@@ -170,12 +170,11 @@ function device(serial: string, adb: Adb, shell: (cmd: string) => Promise<string
       return timePlus(time);
     },
     async threads(pid) {
-      const [hz = '', ...stats] = (await shell(`getconf CLK_TCK; cat /proc/${pid}/task/*/stat 2>/dev/null`)).split(
-        '\n',
-      );
+      // A worker that exits between the glob and cat makes cat fail; the other threads' rows still count.
+      const out = await shell(`getconf CLK_TCK; cat /proc/${pid}/task/*/stat 2>/dev/null || true`);
+      const [hz = '', ...stats] = out.split('\n');
       const threads = parseTaskStats(stats.join('\n'), pid, Number(hz));
-      if (!Number(hz) || !threads.some((t) => t.main))
-        throw new Error(`the app (pid ${pid}) is gone: it crashed or was terminated`);
+      if (!Number(hz) || !threads.length) throw new Error(`the app (pid ${pid}) is gone: it crashed or was terminated`);
       return threads;
     },
     async memory(pid) {

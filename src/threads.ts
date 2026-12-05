@@ -37,21 +37,26 @@ export function parseTaskStats(out: string, pid: number, ticksPerSecond: number)
   });
 }
 
-/** Parses the iOS helper's `tid<TAB>ms<TAB>name` lines; the main thread is the one with the lowest id. */
+/**
+ * Parses the iOS helper's `tid<TAB>ms<TAB>name` lines (a thread it could not read has no ms). The main thread is
+ * the lowest id of all of them: when that one could not be read, no thread is main.
+ */
 export function parseThreadList(out: string): ThreadCpu[] {
-  const threads = out.split('\n').flatMap((line) => {
+  const rows = out.split('\n').flatMap((line) => {
     const [tid, ms, ...name] = line.split('\t');
-    const t = { tid: Number(tid), ms: Number(ms), name: name.join('\t'), main: false };
-    return line && Number.isInteger(t.tid) && Number.isFinite(t.ms) ? [t] : [];
+    const t = { tid: Number(tid), ms: ms ? Number(ms) : Number.NaN, name: name.join('\t'), main: false };
+    return line && Number.isInteger(t.tid) ? [t] : [];
   });
-  const main = Math.min(...threads.map((t) => t.tid));
+  const main = Math.min(...rows.map((t) => t.tid));
+  const threads = rows.filter((t) => Number.isFinite(t.ms));
   for (const t of threads) t.main = t.tid === main;
   return threads;
 }
 
 /**
- * CPU per thread role over a window: each matching thread's time at the end minus at the start (a thread born in
- * the window counts whole; one that ended in it is lost). Without `before`, from the process's start.
+ * CPU per thread role over a window: each matching thread's time at the end minus at the start. A thread born in
+ * the window counts whole; one born and gone between the edges is not seen; a role whose thread from the start is
+ * gone at the end is refused, its CPU lost. Without `before`, from the process's start.
  */
 export function threadCpu(
   platform: Platform,
@@ -66,8 +71,11 @@ export function threadCpu(
   for (const metric of wanted) {
     if (metric === 'cpu.ui') {
       const main = after.find((t) => t.main);
-      if (main) values[metric] = spent(main);
-      else refused[metric] = 'NoThread: the app process has no main thread to read';
+      const opened = before.find((t) => t.main);
+      if (!main) refused[metric] = 'NoThread: the main thread could not be read';
+      else if (before.length && opened?.tid !== main.tid)
+        refused[metric] = 'NoThread: the main thread could not be read at both edges of the window';
+      else values[metric] = spent(main);
       continue;
     }
     const names = NAMES[metric]?.[platform];
@@ -76,7 +84,11 @@ export function threadCpu(
       continue;
     }
     const matched = after.filter((t) => names.includes(t.name));
-    if (matched.length) values[metric] = matched.reduce((sum, t) => sum + spent(t), 0);
+    const ended = before.filter((t) => names.includes(t.name) && !after.some((a) => a.tid === t.tid));
+    if (ended.length)
+      refused[metric] =
+        `ThreadEnded: ${ended.map((t) => `${t.name} (${t.tid})`).join(', ')} ended in the window, so its CPU is lost`;
+    else if (matched.length) values[metric] = matched.reduce((sum, t) => sum + spent(t), 0);
     else refused[metric] = `NoThread: no thread named ${names.join(' or ')} (busiest: ${busiest(after)})`;
   }
   return { values, refused };

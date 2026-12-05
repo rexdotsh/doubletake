@@ -70,7 +70,9 @@ n = lib.proc_pidinfo(pid, 28, ctypes.c_uint64(0), ids, ctypes.sizeof(ids))
 if n <= 0: sys.exit(1)
 buf = ctypes.create_string_buffer(112)
 for tid in ids[: n // 8]:
-    if lib.proc_pidinfo(pid, 15, ctypes.c_uint64(tid), buf, 112) != 112: continue
+    if lib.proc_pidinfo(pid, 15, ctypes.c_uint64(tid), buf, 112) != 112:
+        print('%d\t\t' % tid)
+        continue
     user, system = struct.unpack_from('<QQ', buf, 0)
     name = buf.raw[48:112].split(b'\\0', 1)[0].decode('utf-8', 'replace').replace('\\t', ' ').replace('\\n', ' ')
     print('%d\\t%.3f\\t%s' % (tid, (user + system) / 1e6, name))
