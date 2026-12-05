@@ -4,9 +4,11 @@ import { run, sleep } from './sh.ts';
 // second, minus doubletake's own process tree and the device's (the root process that runs it, matched by
 // `isDevice`, and everything below it). A steady background is shared by both sides of a pair; a burst is not.
 
-type Proc = { pid: number; ppid: number; cpuMs: number; command: string };
-/** CPU per process, keyed by pid and command so a reused pid counts as a new process. */
-export type CpuSnapshot = { at: number; byProc: Map<string, number>; names?: Map<string, string> };
+type Proc = { pid: number; ppid: number; cpuMs: number; command: string; ageMs: number };
+/** One process in a snapshot: when it started (host clock, to `ps`'s second), its CPU so far, its program. */
+type Seen = { start: number; cpu: number; name: string };
+/** CPU per process, by pid; a pid whose start moved is another process (a reused pid). */
+export type CpuSnapshot = { at: number; procs: Map<number, Seen> };
 
 /** "1:02.34", "1:02:03", "2-01:02:03" (ps time, macOS or procps) to ms. */
 export function psTime(text: string): number {
@@ -15,13 +17,21 @@ export function psTime(text: string): number {
   return Math.round((Number(days) * 86_400 + parts.reduce((total, part) => total * 60 + part, 0)) * 1000);
 }
 
+/** `ps -Ao pid=,ppid=,etime=,time=,command=` (macOS or procps): `etime` is how long ago the process started. */
 export function parsePs(out: string): Proc[] {
   return out.split('\n').flatMap((line) => {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-    // An exiting process shows as `(name)` (macOS can no longer read its arguments) with its whole life's CPU under a
-    // new command, so as a new process all of it would land in one interval; it was counted as it ran. Zombies too.
-    if (!match || /^(\(.*\)|<defunct>)$/.test(match[4]?.trim() ?? '')) return [];
-    return [{ pid: Number(match[1]), ppid: Number(match[2]), cpuMs: psTime(match[3] ?? '0'), command: match[4] ?? '' }];
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line);
+    return match
+      ? [
+          {
+            pid: Number(match[1]),
+            ppid: Number(match[2]),
+            ageMs: psTime(match[3] ?? '0'),
+            cpuMs: psTime(match[4] ?? '0'),
+            command: match[5] ?? '',
+          },
+        ]
+      : [];
   });
 }
 
@@ -46,7 +56,7 @@ export function others(
 export async function snapshot(isDevice: (command: string, pid: number) => boolean): Promise<CpuSnapshot> {
   // `comm` (the executable's path, last so it may hold spaces) names a program; `command` adds its arguments.
   const [all, comm] = await Promise.all([
-    run('ps', ['-Ao', 'pid=,ppid=,time=,command=']),
+    run('ps', ['-Ao', 'pid=,ppid=,etime=,time=,command=']),
     run('ps', ['-Ao', 'pid=,comm=']),
   ]);
   const exe = new Map(
@@ -55,23 +65,39 @@ export async function snapshot(isDevice: (command: string, pid: number) => boole
       return match ? [[Number(match[1]), match[2] ?? '']] : [];
     }),
   );
+  const at = Date.now();
   const mine = others(parsePs(all.stdout), process.pid, isDevice);
   return {
-    at: Date.now(),
-    byProc: new Map(mine.map((p) => [`${p.pid} ${p.command}`, p.cpuMs])),
-    names: new Map(
-      mine.map((p) => [`${p.pid} ${p.command}`, programOf(exe.get(p.pid) ?? p.command.split(' ')[0] ?? '')]),
+    at,
+    procs: new Map(
+      mine.map((p) => [
+        p.pid,
+        { start: at - p.ageMs, cpu: p.cpuMs, name: programOf(exe.get(p.pid) ?? p.command.split(' ')[0] ?? '') },
+      ]),
     ),
   };
 }
 
+/** `ps` gives start times to the second, read a moment apart: within this, two rows are one process. */
+const SAME_START_MS = 2000;
+
 /**
- * Cores the other processes used between two snapshots. A process new in `b` counts whole; one that exited
- * between them is lost, so snapshots must be close together (the sampler takes one a second).
+ * CPU each process used between two snapshots, ms. A process is its pid and start time, whatever `ps` prints for its
+ * command (an exiting process shows `(name)`, a zombie `<defunct>`): one seen in both counts its delta once, one first
+ * seen in `b` counts whole (from 0 when it started in the window; else its delta is unknown and counting it whole is
+ * the cautious reading). One that started and exited between the two is lost, so snapshots must be close together.
  */
+function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number][] {
+  return [...b.procs].map(([pid, now]) => {
+    const before = a.procs.get(pid);
+    const same = before !== undefined && Math.abs(before.start - now.start) <= SAME_START_MS;
+    return [now, Math.max(0, now.cpu - (same ? before.cpu : 0))];
+  });
+}
+
+/** Cores the other processes used between two snapshots (see `used`). */
 export function coresBetween(a: CpuSnapshot, b: CpuSnapshot): number {
-  let ms = 0;
-  for (const [key, cpu] of b.byProc) ms += Math.max(0, cpu - (a.byProc.get(key) ?? 0));
+  const ms = used(a, b).reduce((sum, [, cpu]) => sum + cpu, 0);
   return ms / Math.max(1, b.at - a.at);
 }
 
@@ -91,12 +117,7 @@ export const programOf = (path: string) => path.split('/').pop() ?? '';
 
 /** CPU ms per program between two snapshots, added into `into`. */
 export function addByProgram(a: CpuSnapshot, b: CpuSnapshot, into: Map<string, number>): void {
-  for (const [key, cpu] of b.byProc) {
-    const ms = Math.max(0, cpu - (a.byProc.get(key) ?? 0));
-    if (!ms) continue;
-    const name = b.names?.get(key) ?? programOf(key.slice(key.indexOf(' ') + 1).split(' ')[0] ?? '');
-    into.set(name, (into.get(name) ?? 0) + ms);
-  }
+  for (const [proc, ms] of used(a, b)) if (ms) into.set(proc.name, (into.get(proc.name) ?? 0) + ms);
 }
 
 export function watchOthers(isDevice: (command: string, pid: number) => boolean): { stop(): Promise<Others> } {

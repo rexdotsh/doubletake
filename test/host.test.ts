@@ -10,12 +10,15 @@ import {
   watchOthers,
 } from '../src/host.ts';
 
-const ps = `  1     0   1:00.00 /sbin/launchd
- 100     1   0:10.00 node doubletake.mjs bench
- 101   100   0:01.00 xcrun simctl launch ABCD app
- 200     1   0:30.00 /CoreSimulator/Devices/ABCD/launchd_sim
- 201   200   0:05.00 /CoreSimulator/Devices/ABCD/data/App.app/App
- 300     1   2:00.00 xcodebuild -scheme Other`;
+const ps = `  1     0 2-01:00:00   1:00.00 /sbin/launchd
+ 100     1      05:00   0:10.00 node doubletake.mjs bench
+ 101   100      00:02   0:01.00 xcrun simctl launch ABCD app
+ 200     1   01:00:00   0:30.00 /CoreSimulator/Devices/ABCD/launchd_sim
+ 201   200      10:00   0:05.00 /CoreSimulator/Devices/ABCD/data/App.app/App
+ 300     1      02:00   2:00.00 xcodebuild -scheme Other`;
+
+/** A process in a snapshot: started `start` ms (host clock), `cpu` ms so far, program `name`. */
+const at = (start: number, cpu: number, name = 'p') => ({ start, cpu, name });
 
 test('doubletake and the device are not other work; their children neither', () => {
   expect(others(parsePs(ps), 100, (command) => command.includes('ABCD/launchd_sim')).map((p) => p.pid)).toEqual([
@@ -23,16 +26,34 @@ test('doubletake and the device are not other work; their children neither', () 
   ]);
 });
 
-test('cores used between two snapshots count new processes whole', () => {
-  const a = { at: 0, byProc: new Map([['300 xcodebuild', 120_000]]) };
+test('cores between two snapshots: each process its delta, one new in the window whole', () => {
+  const a = { at: 0, procs: new Map([[300, at(-100_000, 120_000, 'xcodebuild')]]) };
   const b = {
     at: 10_000,
-    byProc: new Map([
-      ['300 xcodebuild', 140_000],
-      ['301 clang', 5_000],
+    procs: new Map([
+      [300, at(-100_000, 140_000, 'xcodebuild')],
+      [301, at(4000, 5000, 'clang')],
     ]),
   };
   expect(coresBetween(a, b)).toBe(2.5);
+});
+
+test('an exiting process counts its last delta once, whatever ps prints for its command', () => {
+  // macOS while an emulator's qemu exits: same pid and start, `(name)` as its command; procps: `[name] <defunct>`.
+  const [before] = parsePs(' 500     1 10:00 10:00.00 /emu/qemu-system-aarch64 -avd a');
+  const [after] = parsePs(' 500     1 10:05 10:01.50 (qemu-system-aarc)');
+  if (!before || !after) throw new Error('unparsed');
+  expect(after.command).toBe('(qemu-system-aarc)');
+  const a = { at: 0, procs: new Map([[500, at(0 - before.ageMs, before.cpuMs)]]) };
+  const b = { at: 5000, procs: new Map([[500, at(5000 - after.ageMs, after.cpuMs)]]) };
+  // 1.5 s over 5 s, not its 601.5 s lifetime (which would read as 120 cores).
+  expect(coresBetween(a, b)).toBe(0.3);
+});
+
+test('a worker that started in the window and is exiting still counts whole', () => {
+  const a = { at: 0, procs: new Map() };
+  const b = { at: 1000, procs: new Map([[600, at(300, 700, '(worker)')]]) };
+  expect(coresBetween(a, b)).toBe(0.7);
 });
 
 test('a short burst shows in the busiest 5 s, not diluted over the block', () => {
@@ -45,9 +66,9 @@ test('a short burst shows in the busiest 5 s, not diluted over the block', () =>
   expect(busiest(intervals, 5000)).toBe(8);
 });
 
-test('a reused pid with another command is a new process', () => {
-  const a = { at: 0, byProc: new Map([['400 old', 60_000]]) };
-  const b = { at: 1000, byProc: new Map([['400 new', 800]]) };
+test('a reused pid (another start time) is a new process', () => {
+  const a = { at: 0, procs: new Map([[400, at(-60_000, 60_000)]]) };
+  const b = { at: 1000, procs: new Map([[400, at(500, 800)]]) };
   expect(coresBetween(a, b)).toBe(0.8);
 });
 
@@ -73,17 +94,17 @@ test('a block records the mean beside the busiest 5 s', () => {
 test('other work is named by program, summed over its processes', () => {
   const a = {
     at: 0,
-    byProc: new Map([
-      ['1 /emu/qemu-system-aarch64 -avd a', 1000],
-      ['2 /emu/qemu-system-aarch64 -avd b', 0],
+    procs: new Map([
+      [1, at(-9000, 1000, 'qemu-system-aarch64')],
+      [2, at(-9000, 0, 'qemu-system-aarch64')],
     ]),
   };
   const b = {
     at: 2000,
-    byProc: new Map([
-      ['1 /emu/qemu-system-aarch64 -avd a', 2000],
-      ['2 /emu/qemu-system-aarch64 -avd b', 1000],
-      ['3 /usr/bin/java -jar gradle', 3000],
+    procs: new Map([
+      [1, at(-9000, 2000, 'qemu-system-aarch64')],
+      [2, at(-9000, 1000, 'qemu-system-aarch64')],
+      [3, at(500, 3000, 'java')],
     ]),
   };
   const byProgram = new Map<string, number>();
@@ -93,15 +114,6 @@ test('other work is named by program, summed over its processes', () => {
     { name: 'java', cores: 1.5 },
     { name: 'qemu-system-aarch64', cores: 1 },
   ]);
-});
-
-test('a program is named by its executable, even with spaces in the path', () => {
-  const key = '7 /Applications/Android Studio.app/Contents/jbr/bin/java -jar gradle';
-  const a = { at: 0, byProc: new Map([[key, 0]]) };
-  const b = { at: 1000, byProc: new Map([[key, 500]]), names: new Map([[key, 'java']]) };
-  const byProgram = new Map<string, number>();
-  addByProgram(a, b, byProgram);
-  expect([...byProgram]).toEqual([['java', 500]]);
 });
 
 test('the busiest 5 s names what used the most in them, not over the block', () => {
@@ -118,15 +130,4 @@ test('the busiest 5 s names what used the most in them, not over the block', () 
   expect(seen.top[0]?.name).toBe('emulator');
   expect(seen.busiestTop.map((t) => t.name)).toEqual(['mds', 'emulator']);
   expect(seen.busiest).toBe(6);
-});
-
-test('an exited process not yet reaped is not new work: its whole life would land in one interval', () => {
-  // macOS ps while an emulator's qemu exits: same pid, `(name)` for a command, its lifetime CPU (10 min); and a zombie.
-  const out =
-    '  500     1 10:01.50 (qemu-system-aarc)\n  502     1  0:00.00 <defunct>\n  501     1  0:00.40 /usr/bin/clang -c a.c\n';
-  expect(parsePs(out).map((p) => p.pid)).toEqual([501]);
-  const a = { at: 0, byProc: new Map([['500 /emu/qemu-system-aarch64 -avd a', 600_000]]) };
-  const b = { at: 5000, byProc: new Map(parsePs(out).map((p) => [`${p.pid} ${p.command}`, p.cpuMs])) };
-  // Only the new clang counts; the exited qemu's 601.5 s would have read as 120 cores.
-  expect(coresBetween(a, b)).toBe(0.08);
 });
