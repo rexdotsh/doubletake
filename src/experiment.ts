@@ -60,7 +60,7 @@ type Block = {
 const DEFAULT_BOUND = 0.02;
 
 /** Refusals that end one case and let the experiment go on with the next. */
-const CASE_REFUSALS = new Set(['Background', 'PrimaryRefused', 'NoIdleScreen']);
+const CASE_REFUSALS = new Set(['Background', 'PrimaryRefused', 'NoIdleScreen', 'NoLaunchOrigin']);
 
 async function install(o: Pick<BenchOptions, 'device'>, v: Variant): Promise<void> {
   if (v.artifact) await o.device.install(v.artifact);
