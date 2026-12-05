@@ -3,7 +3,7 @@ import { cpus, totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import pkg from '../package.json' with { type: 'json' };
-import { type Bench, allSteps, loadBench, ms } from './bench.ts';
+import { allSteps, loadBench, ms, selectCases } from './bench.ts';
 import type { Device } from './device.ts';
 import { COMPILE_MODES, type CompileMode, Refusal, checkAppId } from './device.ts';
 import { androidDevice } from './android.ts';
@@ -219,14 +219,6 @@ async function variant(
     appId: checkAppId(await device.appId(artifact)),
     label: label ?? basename(artifact).replace(/\.(app|apk)\/?$/, ''),
   };
-}
-
-export function selectCases(bench: Bench, wanted: string[] | undefined, quick = false): string[] {
-  const all = Object.keys(bench.cases);
-  for (const name of wanted ?? [])
-    if (!all.includes(name)) throw new Error(`no case ${name} (cases: ${all.join(', ')})`);
-  if (wanted?.length) return wanted;
-  return quick ? all.slice(0, 1) : all;
 }
 
 function int(text: string | undefined, name: string): number | undefined {

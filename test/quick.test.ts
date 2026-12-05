@@ -1,6 +1,5 @@
 import { expect, test } from 'bun:test';
-import type { Bench } from '../src/bench.ts';
-import { selectCases } from '../src/cli.ts';
+import { type Bench, selectCases } from '../src/bench.ts';
 
 const bench: Bench = { app: { ios: 'x' }, cases: { first: { primary: 'launch' }, second: { primary: 'launch' } } };
 
