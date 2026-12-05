@@ -15,5 +15,12 @@ export default {
       metrics: ['interaction.p95', 'interaction.n', 'interaction.settle', 'cpu.time'],
       runs: 1,
     },
+    // A warm-up scroll in setup: the timed one measures steady scrolling, not the first rows' first composition.
+    scroll: {
+      setup: ['launch', { wait: 'mark:home' }, { scroll: 'down', times: 2 }, { scroll: 'up', times: 3 }],
+      run: [{ scroll: 'down', times: 10 }, { sleep: '1s' }],
+      primary: 'frames.hitch.ratio',
+      metrics: ['frames.dropped', 'frames.hitch.worst', 'cpu.time'],
+    },
   },
 };

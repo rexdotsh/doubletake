@@ -50,6 +50,7 @@ export default {
 - App without the SDK: `cpu.time` (the app's CPU from launch to a fixed hold; on a starved machine less work finishes in the hold, so it needs a quiet host as much as wall time does), `memory.peak`, `launch.visual` (needs a screen that stops moving; `ignore` regions otherwise), `cpu.idle`.
 - With the SDK (`import { start, mark } from 'doubletake/sdk'`): `launch.ttfd` to a mark, `js.stall` for scrolls, `net.requests` (exact) for polling.
 - Per screen, renders and requests: a bench `probe` (`{ cdp: '<metro url>' }` on a dev client, or a `bridge` the app exposes) and `probe.renders`, `probe.commits`, `probe.requests`, `probe.duplicates`, `probe.bytes` in run or idle cases; `report` lists the re-rendering components, duplicate requests and a waterfall.
+- Scrolls and animations: `frames.hitch.ratio` (ms late per second, Apple's hitch ratio) on both platforms, with `frames.dropped` and `frames.hitch.worst`. Android reads it from a Perfetto FrameTimeline trace (API 33+); iOS needs `sdk/swift/Doubletake.swift` in the app (a React Native app too, `Doubletake.start()` from the AppDelegate).
 - Android adds `launch.ttid` (`am start -W`) and `frames.janky` (`gfxinfo`).
 - Is it JS or native? Declare `cpu.js`, `cpu.ui`, `cpu.gc` (and `cpu.render` on Android) beside `cpu.time`: per-thread CPU read at the run's edges, timed-safe, no SDK.
 
@@ -65,7 +66,7 @@ Give a launch case `timeline: true`. The platform's lines (`rn.start`, `js.load`
 
 ## Limits
 
-Simulators and emulators run on the Mac: compare builds, never quote absolute times as a phone's. No UI frame metrics on iOS yet (Instruments). Cold starts are process-cold, not disk-cold.
+Simulators and emulators run on the Mac: compare builds, never quote absolute times as a phone's. On iOS, hitches come only from the Swift SDK (Instruments' hitches refuse the Simulator); the other `frames.*` are Android only. Cold starts are process-cold, not disk-cold.
 
 ## Agents and MCP
 

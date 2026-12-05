@@ -16,8 +16,9 @@ test('SDK lines parse whatever the logger put before them', () => {
     t: 5,
     frames: true,
     network: true,
+    ui: false,
   });
-  expect(parseSdkLine('[doubletake] s 5 -')).toEqual({ kind: 'start', t: 5, frames: false, network: false });
+  expect(parseSdkLine('[doubletake] s 5 -')).toEqual({ kind: 'start', t: 5, frames: false, network: false, ui: false });
   expect(parseSdkLine('[doubletake] f 9 2 33')).toEqual({ kind: 'frame', t: 9, missed: 2, late: 33 });
   expect(parseSdkLine('[doubletake] r 9')).toBeNull();
   expect(parseSdkLine('unrelated')).toBeNull();
