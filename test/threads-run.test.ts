@@ -87,3 +87,18 @@ test("thread reads stay outside an aggregate probe's span", async () => {
   expect(got.refused['probe.requests']).toBeUndefined();
   expect(got.values['probe.requests']).toBe(2);
 });
+
+test('input knows a timed window from untimed setup, so Android never sends a timed tap through Maestro', async () => {
+  const { device, tap } = fake(() => undefined);
+  const calls: boolean[] = [];
+  const recording: Device = {
+    ...device,
+    input: async (_app, _actions, _alerts, _sent, timed) => void calls.push(timed === true),
+  };
+  await run(recording, tap, {
+    setup: ['launch', { tap: [0.5, 0.5] }],
+    run: [{ tap: [0.5, 0.5] }],
+    primary: 'run.duration',
+  });
+  expect(calls).toEqual([false, true]);
+});
