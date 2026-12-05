@@ -71,14 +71,10 @@ test("a process start counts only inside its launch window, from the package's o
 const display = (...fps: number[]) =>
   `Display Devices: size=1\n  DisplayDeviceInfo{"Built-in Screen": uniqueId="local:1", 1080 x 2424, modeId 1, renderFrameRate ${fps[0]}, supportedModes [${fps.map((f, i) => `{id=${i + 1}, width=1080, height=2424, fps=${f}, vsync=${f}, synthetic=false, alternativeRefreshRates=[], supportedHdrTypes=[]}`).join(', ')}], colorMode 0, state ON}\n`;
 
-test('the refresh period: one supported rate, or min and peak pinned to one; otherwise refused', () => {
+test('the refresh period: one supported rate; a multi-rate display is refused, whatever its settings', () => {
   // The API 36 emulator: one 60 Hz mode.
-  expect(refreshPeriod(display(60.000004), 'null', 'null')).toBeCloseTo(16.6667, 3);
-  // A 60/120 Hz panel unpinned: a touch boost could switch it mid-run (every-other-refresh frames at 120 Hz would
-  // look on time at 60), so no period.
-  expect(refreshPeriod(display(60, 120), 'null', 'null')).toMatch(/supports 60, 120 Hz.*do not pin one/);
-  expect(refreshPeriod(display(60, 120), '60', '120')).toMatch(/do not pin one/);
-  expect(refreshPeriod(display(60, 120), '120.0', '120.0')).toBeCloseTo(8.3333, 3);
-  expect(refreshPeriod(display(60, 120), '90', '90')).toMatch(/do not pin one/);
-  expect(refreshPeriod('no displays', 'null', 'null')).toMatch(/lists no refresh rates/);
+  expect(refreshPeriod(display(60.000004))).toBeCloseTo(16.6667, 3);
+  // A 60/120 Hz panel: a touch boost or a battery saver cap could change the period mid-run.
+  expect(refreshPeriod(display(60, 120))).toMatch(/supports 60, 120 Hz: hitches need a single-rate display/);
+  expect(refreshPeriod('no displays')).toMatch(/lists no refresh rates/);
 });

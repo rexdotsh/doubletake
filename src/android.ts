@@ -95,21 +95,18 @@ export function parseGfxinfo(out: string): { total: number; janky: number; p90: 
 }
 
 /**
- * The default display's refresh period (ms), when it cannot change during a run: the display supports one refresh
- * rate, or the system's min and peak refresh rate settings pin it to one it supports. Otherwise why not: a mode
- * switch (a touch boost to 120 Hz) would change the period mid-run, and no trace says when.
+ * The default display's refresh period (ms), when it cannot change during a run: the display supports exactly one
+ * refresh rate (the emulator). A multi-rate display is refused: a mode switch (a touch boost, a battery saver cap)
+ * would change the period mid-run, and no trace says when.
  */
-export function refreshPeriod(display: string, minSetting: string, peakSetting: string): number | string {
+export function refreshPeriod(display: string): number | string {
   // The first display's info line lists every mode it supports, each with its fps.
   const info = /DisplayDeviceInfo\{[^\n]*/.exec(display)?.[0] ?? '';
   const rates = [...new Set([...info.matchAll(/\bfps=([\d.]+)/g)].map((m) => Math.round(Number(m[1]) * 100) / 100))];
-  if (!rates.length) return 'the display lists no refresh rates (dumpsys display)';
   const [only] = rates;
-  if (rates.length === 1 && only) return 1000 / only;
-  const [min, peak] = [minSetting, peakSetting].map((v) => Number(v.trim()));
-  const pinned = rates.find((r) => Math.abs(r - (min ?? 0)) < 0.5 && Math.abs(r - (peak ?? 0)) < 0.5);
-  if (pinned) return 1000 / pinned;
-  return `the display supports ${rates.join(', ')} Hz and min/peak_refresh_rate (${minSetting.trim()}, ${peakSetting.trim()}) do not pin one: \`adb shell settings put system min_refresh_rate <hz>\` and \`peak_refresh_rate <hz>\` for the run`;
+  if (!only) return 'the display lists no refresh rates (dumpsys display)';
+  if (rates.length === 1) return 1000 / only;
+  return `the display supports ${rates.join(', ')} Hz: hitches need a single-rate display until the period in effect can be verified`;
 }
 
 /** Parses `dumpsys meminfo <pid>`: TOTAL PSS and TOTAL RSS in KB, as MiB. */
@@ -281,12 +278,7 @@ function device(
     components.set(pkg, resolved);
     return resolved;
   };
-  const refresh = async () =>
-    refreshPeriod(
-      await shell('dumpsys display'),
-      await shell('settings get system min_refresh_rate'),
-      await shell('settings get system peak_refresh_rate'),
-    );
+  const refresh = async () => refreshPeriod(await shell('dumpsys display'));
   // `wm size` prints the physical size, then an override when one is set: the display draws at the last.
   const screen = async () => {
     const [w, h] = ([...(await shell('wm size')).matchAll(/(\d+)x(\d+)/g)].at(-1)?.slice(1) ?? ['1080', '2400']).map(
