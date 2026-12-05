@@ -33,6 +33,11 @@ const escape = (text: string) =>
 export async function sideBySide(left: Clip, right: Clip, out: string): Promise<void> {
   const ffmpeg = ffmpegPath();
   const filters = (await run(ffmpeg, ['-hide_banner', '-filters'], { check: false })).stdout;
+  // The hardware H.264 encoder on macOS (a fraction of libx264's CPU, so a bench running beside it stays quiet).
+  const encoders = (await run(ffmpeg, ['-hide_banner', '-encoders'], { check: false })).stdout;
+  const codec = encoders.includes('h264_videotoolbox')
+    ? ['-c:v', 'h264_videotoolbox', '-q:v', '50', '-allow_sw', '1']
+    : ['-c:v', 'libx264', '-crf', '23'];
   const fontfile = filters.includes('drawtext') ? await font() : undefined;
   const length = Math.max(left.seconds - left.start, right.seconds - right.start) + 0.5;
   const side = (i: number, clip: Clip) => {
@@ -62,12 +67,9 @@ export async function sideBySide(left: Clip, right: Clip, out: string): Promise<
     graph,
     '-map',
     '[v]',
-    '-c:v',
-    'libx264',
+    ...codec,
     '-pix_fmt',
     'yuv420p',
-    '-crf',
-    '23',
     '-movflags',
     '+faststart',
     out,
