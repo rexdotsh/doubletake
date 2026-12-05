@@ -56,20 +56,12 @@ const experiment = (s: Series[], extra: Partial<Experiment> = {}): Experiment =>
   series: s,
   checks: [],
   warnings: [],
-  invocation: [
-    'bench',
-    'app.bench.ts',
-    '--base',
-    '/b/base.app',
-    '--head',
-    "/b/it's head.app",
-    '--device',
-    'Sim A',
-    '--case',
-    'x',
-    '--pairs=12',
-    '--json',
-  ],
+  invocation: {
+    argv: 'bench app.bench.ts --base /b/base.app --head HEAD --device SIM --case x --pairs=12 --json'
+      .split(' ')
+      .map((a) => ({ HEAD: "/b/it's head.app", SIM: 'Sim A' })[a] ?? a),
+    cwd: '/work/my app',
+  },
   ...extra,
 });
 
@@ -143,10 +135,25 @@ test('the re-run comes from the recorded invocation, quoted, with its device fla
   const s = series({ primary: cmp('cpu.time', 500, 650) });
   const [next] = only(whyOf(experiment([s]))).next;
   expect(next).toBe(
-    "doubletake bench app.bench.ts --base /b/base.app --head '/b/it'\\''s head.app' --device 'Sim A' --case 'cold start' --pairs 0 --profile   # profiles only: where the time went, per function",
+    "cd '/work/my app' && doubletake bench app.bench.ts --base /b/base.app --head '/b/it'\\''s head.app' --device 'Sim A' --case 'cold start' --pairs 0 --profile   # profiles only: where the time went, per function",
   );
-  const remote = only(whyOf(experiment([s], { via: { ssh: 'ssh mac' } }))).next[0];
-  expect(remote).toContain('# on the device host (ssh mac), whose paths these are');
+  // A --host run keeps the client's command line, so the re-run stages through the host again.
+  const argv = [
+    'bench',
+    'b.ts',
+    '--base',
+    'a.app',
+    '--head',
+    'b.app',
+    '--host',
+    'ssh mac',
+    '--host-init',
+    '. ~/env.sh',
+  ];
+  const remote = only(whyOf(experiment([s], { invocation: { argv, cwd: '/w' } }))).next[0];
+  expect(remote).toStartWith(
+    "cd /w && doubletake bench b.ts --base a.app --head b.app --host 'ssh mac' --host-init '. ~/env.sh' --case 'cold start'",
+  );
   const old = only(whyOf(experiment([s], { invocation: undefined }))).next[0];
   expect(old).toContain('this record predates kept invocations');
   // Profiles refused: no profile command, the refusal instead.

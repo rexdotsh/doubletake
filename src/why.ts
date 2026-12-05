@@ -215,15 +215,17 @@ const REPLACED = new Map([
 const quote = (arg: string) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`);
 
 /**
- * The command line that reruns `case` as the experiment was run, with `extra` flags, quoted for a POSIX shell. A
- * `--host` run's invocation is the host's (its paths are there); a record from before invocations were kept says so.
+ * The command line that reruns `case` as the experiment was run, from the folder it ran in, with `extra` flags,
+ * quoted for a POSIX shell (a `--host` run's is the client's, so it stages through the host again). A record from
+ * before invocations were kept says so.
  */
 function rerun(e: Experiment, name: string, extra: string[]): string {
   if (!e.invocation)
     return `# rerun the bench with --case ${quote(name)} ${extra.join(' ')} (this record predates kept invocations)`;
+  const { argv, cwd } = e.invocation;
   const kept: string[] = [];
-  for (let i = 0; i < e.invocation.length; i++) {
-    const arg = e.invocation[i] ?? '';
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? '';
     const flag = arg.split('=')[0] ?? arg;
     if (REPLACED.has(flag)) {
       if (REPLACED.get(flag) && !arg.includes('=')) i++;
@@ -231,8 +233,7 @@ function rerun(e: Experiment, name: string, extra: string[]): string {
     }
     kept.push(arg);
   }
-  const command = ['doubletake', ...kept, '--case', name, ...extra].map(quote).join(' ');
-  return e.via ? `${command}   # on the device host (${e.via.ssh}), whose paths these are` : command;
+  return `cd ${quote(cwd)} && ${['doubletake', ...kept, '--case', name, ...extra].map(quote).join(' ')}`;
 }
 
 export function whyOf(e: Experiment, blocks: readonly BlockLoad[] = [], only?: readonly string[]): Why {

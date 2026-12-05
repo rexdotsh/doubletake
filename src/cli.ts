@@ -294,7 +294,7 @@ async function remote(command: 'bench' | 'check', file: string, ssh: string, fla
   });
   if (!fetched) return;
   const { dir, experiment } = await loadExperiment(id);
-  experiment.via = { ssh, ...(flags['host-init'] && { init: flags['host-init'] }) };
+  experiment.invocation = { argv: process.argv.slice(2), cwd: process.cwd() };
   await saveExperiment(dir, experiment);
   out(flags.json ? JSON.stringify(experiment, null, 2) : summary(experiment));
 }
@@ -380,18 +380,17 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     series: [],
     checks: [],
     warnings: [],
-    invocation: process.argv.slice(2),
+    invocation: { argv: process.argv.slice(2), cwd: process.cwd() },
   };
   log(`doubletake ${id}: ${device.name} (${device.os}), ${cases.length} case(s), results in ${dir}`);
   const queue = { budgetMs: flags.queue ? ms(flags.queue) : 30 * 60_000, waitedMs: 0 };
   if (flags.why !== undefined && flags.why !== 'auto' && flags.why !== 'off')
     throw new Error(`--why is auto or off, not ${flags.why}`);
   const settings = { pairs: int(flags['profile-pairs'], 'profile-pairs') ?? 6, metro: flags.metro, symbols };
-  if (settings.pairs < 1 && (flags.profile || flags.why === 'auto'))
-    throw new Error('--profile-pairs must be at least 1 with --profile or --why auto');
+  if (settings.pairs < 1 && (flags.profile || (command === 'bench' && flags.why !== 'off')))
+    throw new Error('--profile-pairs must be at least 1 (a bench profiles moved cases unless --why off)');
   const profile = flags.profile ? settings : undefined;
-  const autoProfile =
-    command === 'bench' && !flags.profile && flags.why !== 'off' && settings.pairs > 0 ? settings : undefined;
+  const autoProfile = command === 'bench' && !flags.profile && flags.why !== 'off' ? settings : undefined;
   const common = {
     device,
     bench: loaded,
