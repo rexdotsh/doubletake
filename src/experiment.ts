@@ -38,6 +38,8 @@ export type BenchOptions = {
   queue: { budgetMs: number; waitedMs: number };
   /** `--profile`: profiled blocks after each case's pairs (with `pairs: 0`, instead of them). */
   profile?: ProfileSettings;
+  /** `--why auto`: profiled blocks after the pairs for the cases whose primary decided a direction. */
+  autoProfile?: ProfileSettings;
 };
 
 function caseOf(bench: Bench, name: string): Case {
@@ -432,11 +434,28 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     }
     await saveExperiment(o.dir, o.experiment);
   }
-  await profiles(o, [o.base, o.head], async (v) => {
+  const prepare = async (v: Variant) => {
     if (o.base.appId === o.head.appId) await install(o, v);
     await compile(o, v);
     await quiet(o);
-  });
+  };
+  await profiles(o, [o.base, o.head], prepare);
+  const directed = o.experiment.series.filter(
+    (s) => s.primary.verdict_kind === 'better' || s.primary.verdict_kind === 'worse',
+  );
+  if (o.autoProfile && directed.length) {
+    o.log(`why: profiling ${directed.map((s) => s.case).join(', ')} (its primary moved; --why off skips this)`);
+    try {
+      await profiles({ ...o, profile: o.autoProfile, cases: directed.map((s) => s.case) }, [o.base, o.head], prepare);
+    } catch (error) {
+      // Profiles explain a verdict; failing to record them never costs the verdict.
+      const reason = `auto-profile failed: ${error instanceof Error ? error.message : String(error)}`;
+      o.log(`why: ${reason}`);
+      for (const s of directed)
+        if (!o.experiment.profiles?.some((p) => p.case === s.case))
+          (o.experiment.profile_refusals ??= []).push({ case: s.case, reason });
+    }
+  }
   o.experiment.warnings.push(...compileWarnings(o.experiment.plan));
   o.experiment.decided = !o.experiment.refused_cases?.length && o.experiment.series.every((s) => s.primary.decided);
   if (o.video && o.experiment.refused_cases?.some((r) => r.case === o.video))

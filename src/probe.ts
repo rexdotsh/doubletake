@@ -62,7 +62,7 @@ const RENDER_METRICS = ['probe.commits', 'probe.renders'];
 const NET_METRICS = ['probe.requests', 'probe.duplicates', 'probe.bytes'];
 const TOP_KEYS = 12;
 const WATERFALL = 100;
-const COMPONENTS = 40;
+export const COMPONENTS = 40;
 
 function string(value: unknown, where: string): string {
   if (typeof value !== 'string' || !value) throw new Error(`${where}: expected a string`);

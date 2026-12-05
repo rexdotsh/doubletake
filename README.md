@@ -239,6 +239,23 @@ Source maps: `<build>.map` beside the build, or `--base-map`/`--head-map` (Metro
 
 What you get, per case and kind: top functions by self and total time, top modules (packages and app folders for JS, libraries for native) and threads, a self-contained flame graph SVG per side (`profiles/<case>/<kind>-<side>.svg`), the mean profile as a `.cpuprofile` for Chrome DevTools or speedscope, and the raw files of every run. With two sides, a diff per function and module: medians over the pairs, and a function is called slower or faster only when its per-pair differences agree as the verdicts demand (a bootstrap interval that clears zero, a signed-rank test below 5%, 6 pairs or more) and the change is at least 5 ms and 5%. That test is per row, not corrected across rows: a lone row is a lead to read in the flame graphs, not a verdict. The PR card lists the rows that moved.
 
+## Why it moved
+
+`doubletake why <exp>` lists what moved with each case's primary, from records the experiment already has, each fact with the record it came from, ranked by size in ms, then the commands that would tell more. It names co-movers, not causes.
+
+| Rule                                | From                                                                                                         |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `host-load`                         | `blocks.ndjson`: other processes used 1 core or more beside one side's timed blocks than the other's (first) |
+| `phase`                             | a launch timeline's phases that moved, largest first                                                         |
+| `dominant-thread`                   | the per-thread CPU metric (`cpu.js`, `cpu.ui`, `cpu.render`, `cpu.gc`) that moved most                       |
+| `profile-<kind>`                    | the profile diff's functions called slower (or faster) in the primary's direction                            |
+| `renders`, `duplicates`, `requests` | the probe's per-component renders and requests, when their metric moved                                      |
+| `frames`, `mover`                   | any other secondary that moved (frames, taps, memory, requests)                                              |
+
+Verdicts (declared metrics, host load, the probe) come first. Undeclared phases (only with 6+ pairs, their interval clear of zero and a signed-rank p under 5% split over the case's undeclared phases) and profile rows are listed apart as leads: each is tested alone, not corrected with the rest. Probe facts need both sides' counts; a component missing from a capped list is unknown, never 0. Next commands are rebuilt from the bench's recorded command line and folder (quoted, run from that folder; a `--host` run records the client's, so the re-run stages through the host again; older records say they cannot be exact). `--format json` gives `{ id, cases, refused }`.
+
+A bench profiles a case after its pairs when its primary decided a direction (`--why auto`, the default; `--why off` profiles only with `--profile`), so `why` has a profile diff to read. Without one, the first next step is the exact `--pairs 0 --profile` command for that case; an underpowered primary gets the `--pairs` it needs, and uneven host load a rerun on a quiet machine.
+
 ## How a verdict is made
 
 - Each side gets one discarded warm-up block, then pairs alternate base, head and head, base. A block installs the build (when both share a bundle id), does one discarded run, then 3 measured runs; the block's value is their median.
@@ -258,6 +275,7 @@ doubletake bundle <js> <map> [<base js> <base map>]  # what a Metro bundle ships
 doubletake report [exp|latest] [--format text|md|json] [--comment <pr> [--repo owner/name]]
 doubletake timeline [exp|latest] [--case name] [--format text|json] [--out dir]  # launch timelines and SVGs
 doubletake open [exp|latest] [--out file]           # one Perfetto trace of the experiment, for ui.perfetto.dev
+doubletake why [exp|latest] [--case name] [--format text|json]  # what moved with each primary, and what to run next
 doubletake status
 doubletake look --platform ios|android [--device id] # a screenshot and the accessibility tree: what to tap
 doubletake query [exp|latest] [--case name] [--metric name]  # every run's values and refusals, as JSON
@@ -275,6 +293,7 @@ Exit codes: 0 done, 1 error, 4 a primary or a whole case was refused (a busy hos
 - `--side-by-side` (iOS) installs both builds as copies under `<bundle id>.doubletakebase` and `.doubletakehead`, ad-hoc signed without entitlements; both copies are uninstalled first, so each experiment starts from empty containers, and no block reinstalls. Apps with extensions and benches with deep links are refused (both copies claim the same URL schemes).
 - `--video <case>` films one more run per side after the pairs (never a timed one) and puts them side by side with a shared timer.
 - `--profile` records profiles in extra pairs after the timed ones: see [Profiles](#profiles).
+- `--why auto|off`: by default a case whose primary decided a direction gets the same profiled pairs after its pairs; see [Why it moved](#why-it-moved).
 - `open` writes `timeline.pftrace` in the experiment: a track per block (case, pair, side) with the block, each run (every value it measured as an argument), its marks and the phases between them, each tap from touch-down to its first change and to settle, and `cpu.*` over each run as a share of one core. Android tap cases keep each run's Perfetto input and frame trace (`traces/`); `open` appends them, so the app's real frames and input events sit under doubletake's tracks on one clock (the device's wall clock, through the traces' clock snapshots). With `--profile` on Android, each profiled run's simpleperf samples are there too, as Perfetto CPU-profile samples on the app's threads (simpleperf records them on the device's wall clock, the timeline's), so a selection shows its flame graph. iOS `sample` profiles give a call tree without times and JS profiles are not placed yet: `open` says so and leaves them out. Runs from before `open` existed carry no times and are left out.
 - `--detach` (bench, check) starts the run in the background and prints its experiment id; `progress <id>` says whether it is running, done or failed, with its last log lines and, once done, the record. The job's files live in `~/.doubletake/jobs/`.
 - `look` writes a PNG and prints the accessibility tree (AXe `describe-ui` on iOS, in points; `uiautomator dump` on Android, in pixels), so an agent can see a screen and pick a tap target before writing a flow.
