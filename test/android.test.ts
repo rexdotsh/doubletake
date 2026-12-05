@@ -6,14 +6,15 @@ import {
   parseMeminfo,
   refreshPeriod,
   startTicks,
-  topActivity,
+  activityProcess,
+  uidProcesses,
   verifiedStart,
 } from '../src/android.ts';
 
 test('am start -W', () => {
   const out =
     'Starting: Intent { cmp=dev.x/.MainActivity }\nStatus: ok\nLaunchState: COLD\nActivity: dev.x/.MainActivity\nTotalTime: 812\nWaitTime: 815\nComplete\n';
-  expect(parseAmStart(out)).toEqual({ totalTime: 812, launchState: 'COLD' });
+  expect(parseAmStart(out)).toEqual({ totalTime: 812, launchState: 'COLD', activity: 'dev.x/.MainActivity' });
 });
 
 test('gfxinfo', () => {
@@ -101,11 +102,29 @@ test('the refresh period: one supported rate; multi-rate and adaptive displays r
   expect(refreshPeriod('no displays', 36)).toMatch(/lists no refresh rates/);
 });
 
-test('the launched activity from dumpsys activity top (API 36): its pid and uid', () => {
+// `dumpsys activity activities` and `dumpsys activity processes` lines from an API 36 emulator (names shortened).
+const RECORDS = [
+  '    * Hist  #0: ActivityRecord{188742426 u0 dev.example.app/.MainActivity t325}',
+  '      app=ProcessRecord{1d2aee6 10041:dev.example.app/u0a214}',
+  '    * Hist  #0: ActivityRecord{89164872 u0 dev.example.other/.MainActivity t324}',
+  '      app=ProcessRecord{9a1b2c3 9000:dev.example.other/u0a200}',
+].join('\n');
+
+test("the launched activity's process from Activity Manager's records, only when exactly one", () => {
+  expect(activityProcess(RECORDS, 'dev.example.app/.MainActivity')).toEqual({ pid: 10041, uid: 10214 });
+  expect(activityProcess(RECORDS, 'dev.example.app/.Other')).toBeUndefined();
+  const twice = `${RECORDS}\n    * Hist  #1: ActivityRecord{1 u0 dev.example.app/.MainActivity t326}\n      app=ProcessRecord{2 10050:dev.example.app/u0a214}`;
+  expect(activityProcess(twice, 'dev.example.app/.MainActivity')).toBeUndefined();
+});
+
+test("every process of the app's uid, by any name", () => {
   const out = [
-    '  ACTIVITY dev.example.launcher/.Home 2c0061a pid=1094 userId=0 uid=10185 displayId=0(type=INTERNAL)',
-    '  ACTIVITY dev.example.app/.MainActivity c4a7e48 pid=7655 userId=0 uid=10214 displayId=0(type=INTERNAL)',
+    '  *APP* UID 10214 ProcessRecord{1d2aee6 10041:dev.example.app/u0a214}',
+    '  *APP* UID 10214 ProcessRecord{3e4f5a6 10077:dev.example.ui/u0a214}',
+    '  *APP* UID 10185 ProcessRecord{bc3c41e 1072:dev.example.launcher/u0a185}',
   ].join('\n');
-  expect(topActivity(out, 'dev.example.app')).toEqual({ pid: 7655, uid: 10214 });
-  expect(topActivity(out, 'dev.example')).toBeUndefined();
+  expect(uidProcesses(out, 10214)).toEqual([
+    { pid: 10041, name: 'dev.example.app' },
+    { pid: 10077, name: 'dev.example.ui' },
+  ]);
 });

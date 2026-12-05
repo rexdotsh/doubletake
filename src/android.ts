@@ -31,9 +31,13 @@ async function aapt2(): Promise<string | undefined> {
 }
 
 /** Parses `am start -W` output: TotalTime is the launch to the first frame. */
-export function parseAmStart(out: string): { totalTime?: number; launchState?: string } {
+export function parseAmStart(out: string): { totalTime?: number; launchState?: string; activity?: string } {
   const total = /TotalTime:\s*(\d+)/.exec(out)?.[1];
-  return { totalTime: total ? Number(total) : undefined, launchState: /LaunchState:\s*(\w+)/.exec(out)?.[1] };
+  return {
+    totalTime: total ? Number(total) : undefined,
+    launchState: /LaunchState:\s*(\w+)/.exec(out)?.[1],
+    activity: /^Activity:\s*(\S+)/m.exec(out)?.[1],
+  };
 }
 
 const attr = (node: string, name: string) =>
@@ -203,12 +207,33 @@ export function startTicks(stat: string, pid: number): number | undefined {
   return Number.isInteger(ticks) ? ticks : undefined;
 }
 
-/** The launched activity's process and uid, from `dumpsys activity top`'s `ACTIVITY <pkg>/…` lines (the last). */
-export function topActivity(out: string, pkg: string): { pid: number; uid: number } | undefined {
-  const line = out.split('\n').findLast((l) => l.trim().startsWith(`ACTIVITY ${pkg}/`));
-  const pid = Number(/\bpid=(\d+)/.exec(line ?? '')?.[1]);
-  const uid = Number(/\buid=(\d+)/.exec(line ?? '')?.[1]);
-  return pid && uid ? { pid, uid } : undefined;
+/** An app uid from Activity Manager's user and app ids: `u0a214` is 10214. */
+const appUid = (user: string, app: string) => Number(user) * 100_000 + 10_000 + Number(app);
+
+/**
+ * The process holding `component`'s activity, from `dumpsys activity activities` (its `Hist #n: ActivityRecord{…}`
+ * line, then its `app=ProcessRecord{… pid:name/uXaY}`): undefined unless exactly one record is that activity.
+ */
+export function activityProcess(out: string, component: string): { pid: number; uid: number } | undefined {
+  const found: { pid: number; uid: number }[] = [];
+  let mine = false;
+  for (const line of out.split('\n')) {
+    if (/Hist +#\d+:/.test(line)) mine = line.includes(` ${component} `);
+    const app = mine ? /app=ProcessRecord\{\S+ (\d+):\S+\/u(\d+)a(\d+)\}/.exec(line) : null;
+    if (app) {
+      found.push({ pid: Number(app[1]), uid: appUid(app[2] ?? '', app[3] ?? '') });
+      mine = false;
+    }
+  }
+  return found.length === 1 ? found[0] : undefined;
+}
+
+/** Every process of `uid` in `dumpsys activity processes`' `*APP* UID n ProcessRecord{… pid:name/…}` lines. */
+export function uidProcesses(out: string, uid: number): { pid: number; name: string }[] {
+  return out.split('\n').flatMap((line) => {
+    const m = /\*APP\* UID (\d+) ProcessRecord\{\S+ (\d+):([^/\s]+)\//.exec(line);
+    return m && Number(m[1]) === uid ? [{ pid: Number(m[2]), name: m[3] ?? '' }] : [];
+  });
 }
 
 /**
@@ -225,7 +250,7 @@ export function verifiedStart(launch: {
   processes: readonly { pid: number; name: string }[];
 }): { bootStart: number } | { startRefusal: string } {
   const { pkg, ticks, hz, window, activity, processes } = launch;
-  if (!activity) return { startRefusal: `Activity Manager shows no activity of ${pkg}` };
+  if (!activity) return { startRefusal: `Activity Manager has no single record of the activity ${pkg} launched` };
   if (processes.length !== 1 || processes[0]?.pid !== activity.pid)
     return {
       startRefusal: `the app's uid ran ${processes.length} processes (${processes.map((p) => p.name).join(', ')}), not just the launched activity's (pid ${activity.pid})`,
@@ -407,15 +432,13 @@ function device(
       restless.delete(pkg);
       await shell(`am force-stop ${pkg}`);
     },
-    async launch(pkg) {
+    async launch(pkg, origin) {
       restless.delete(pkg);
       const before = Date.now();
       // The boot clock (/proc/uptime) on both sides of the launch command: the window its process must start in.
       const out = await shell(`cat /proc/uptime; am start -W -n ${await component(pkg)}; cat /proc/uptime`);
-      const { totalTime } = parseAmStart(out);
-      // The process Activity Manager says holds the launched activity, and every process of the app's uid.
-      const top = topActivity(await shell(`dumpsys activity top | grep -E '^ *ACTIVITY ${pkg}/' || true`), pkg);
-      const pid = top?.pid ?? Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
+      const { totalTime, activity } = parseAmStart(out);
+      const pid = Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
       if (!pid) throw new Error(`${pkg} is not running after am start: ${out.trim()}`);
       // TotalTime counts from the intent; the process starts a few ms later. Marks are timed from the intent
       // (ActivityTaskManager's START line), as Android's own TTID is.
@@ -424,26 +447,31 @@ function device(
       ).trim();
       const t = Number(/^\s*(\d+\.\d+)/.exec(startLine)?.[1]);
       const offset = await clockOffset(shell);
-      const [hz = '', stat = '', ...rows] = (
-        await shell(`getconf CLK_TCK; cat /proc/${pid}/stat 2>/dev/null || echo; ps -A -o UID=,PID=,NAME=`)
-      ).split('\n');
-      const uptimes = [...out.matchAll(/^\s*(\d+\.\d+)\s+\d+\.\d+\s*$/gm)].map((m) => Number(m[1]) * 1000);
-      const start = verifiedStart({
-        pkg,
-        ticks: startTicks(stat, pid),
-        hz: Number(hz),
-        window: { from: uptimes[0], to: uptimes.at(-1) },
-        activity: top,
-        processes: rows.flatMap((r) => {
-          const [uid, p, process] = r.trim().split(/\s+/);
-          return top && Number(uid) === top.uid ? [{ pid: Number(p), name: process ?? '' }] : [];
-        }),
-      });
-      return {
+      const launched = {
         t0: Number.isFinite(t) && t * 1000 >= before + offset - 5000 ? t * 1000 - offset : before,
         pid,
         ttid: totalTime,
-        ...start,
+      };
+      if (!origin) return launched;
+      // Activity Manager's own records (system_server's state, no call into the app): the launched activity's
+      // process, and every process of its uid.
+      const [records, processes, hz = '', stat = ''] = (
+        await shell(
+          `dumpsys activity activities | grep -E 'Hist +#|app=ProcessRecord'; echo @@; dumpsys activity processes | grep -F '*APP* UID'; echo @@; getconf CLK_TCK; echo @@; cat /proc/${pid}/stat 2>/dev/null || true`,
+        )
+      ).split('@@\n');
+      const uptimes = [...out.matchAll(/^\s*(\d+\.\d+)\s+\d+\.\d+\s*$/gm)].map((m) => Number(m[1]) * 1000);
+      const holder = activity === undefined ? undefined : activityProcess(records ?? '', activity);
+      return {
+        ...launched,
+        ...verifiedStart({
+          pkg,
+          ticks: holder ? startTicks(stat.trim(), holder.pid) : undefined,
+          hz: Number(hz.trim()),
+          window: { from: uptimes[0], to: uptimes.at(-1) },
+          activity: holder,
+          processes: holder ? uidProcesses(processes ?? '', holder.uid) : [],
+        }),
       };
     },
     async compile(pkg, mode) {

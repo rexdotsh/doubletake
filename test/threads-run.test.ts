@@ -102,3 +102,17 @@ test('input knows a timed window from untimed setup, so Android never sends a ti
   });
   expect(calls).toEqual([false, true]);
 });
+
+test("an unfilmed launch never asks for the process start's Activity Manager records", async () => {
+  const { device, tap } = fake(() => undefined);
+  const asked: (boolean | undefined)[] = [];
+  const launching: Device = {
+    ...device,
+    launch: async (_app, origin) => {
+      asked.push(origin);
+      return { t0: Date.now(), pid: 1 };
+    },
+  };
+  await run(launching, tap, { launch: { hold: '0s' }, primary: 'cpu.time' });
+  expect(asked).toEqual([false]);
+});

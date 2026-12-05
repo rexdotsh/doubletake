@@ -83,7 +83,8 @@ export interface Device {
   uninstall(appId: string): Promise<void>;
   isInstalled(appId: string): Promise<boolean>;
   terminate(appId: string): Promise<void>;
-  launch(appId: string): Promise<Launched>;
+  /** `origin`: also verify the process start `launch.visual` counts from (Android: Activity Manager's records). */
+  launch(appId: string, origin?: boolean): Promise<Launched>;
   /** The process's user + system CPU time so far: cheap, read right at a window's edges. */
   cpuMs(pid: number): Promise<number>;
   /** Each thread's CPU time so far, as cheap as `cpuMs`: read at the window's edges for the per-thread metrics. */

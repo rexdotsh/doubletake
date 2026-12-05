@@ -25,11 +25,13 @@ export type FlowState = {
   inputs?: Input[];
   /** Inside a measured window: input takes no path whose own cost differs between runs (Android: no Maestro). */
   timed?: boolean;
+  /** A launch here is timed by `launch.visual`, which needs its verified process start. */
+  origin?: boolean;
 };
 
 export async function launch(state: FlowState): Promise<Launched> {
   await state.device.terminate(state.appId);
-  const launched = await state.device.launch(state.appId);
+  const launched = await state.device.launch(state.appId, state.origin);
   state.launched = launched;
   state.since = launched.t0 + state.offset;
   return launched;

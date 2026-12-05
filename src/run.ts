@@ -401,6 +401,7 @@ async function launchRun(
     await sleep(1000);
   }
   await ctx.profile?.start(state, true);
+  state.origin = ctx.video !== undefined;
   const launched = await launch(state);
   await ctx.profile?.launched(state);
   const start = launched.t0 + ctx.offset;
