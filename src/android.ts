@@ -59,6 +59,7 @@ export function parseUiDump(xml: string): Element[] {
     elements.push({
       type: attr(node, 'class').split('.').at(-1) ?? '',
       label: attr(node, 'text') || attr(node, 'content-desc'),
+      ...(attr(node, 'text') && attr(node, 'content-desc') && { alt: attr(node, 'content-desc') }),
       id: attr(node, 'resource-id'),
       frame: { x: x1 ?? 0, y: y1 ?? 0, w: (x2 ?? 0) - (x1 ?? 0), h: (y2 ?? 0) - (y1 ?? 0) },
       prompt: false,
@@ -202,21 +203,33 @@ export function startTicks(stat: string, pid: number): number | undefined {
   return Number.isInteger(ticks) ? ticks : undefined;
 }
 
+/** The launched activity's process and uid, from `dumpsys activity top`'s `ACTIVITY <pkg>/…` lines (the last). */
+export function topActivity(out: string, pkg: string): { pid: number; uid: number } | undefined {
+  const line = out.split('\n').findLast((l) => l.trim().startsWith(`ACTIVITY ${pkg}/`));
+  const pid = Number(/\bpid=(\d+)/.exec(line ?? '')?.[1]);
+  const uid = Number(/\buid=(\d+)/.exec(line ?? '')?.[1]);
+  return pid && uid ? { pid, uid } : undefined;
+}
+
 /**
- * The launched process's start on the boot clock (ms), only when it can be this launch's: it started inside the
- * launch command's window (boot clock before and after `am start -W`, 10 ms ticks either side), and the package has
- * exactly one process, the default one, so the activity drew in it. Otherwise why not.
+ * The launched process's start on the boot clock (ms), only when it can be this launch's: it is the process Activity
+ * Manager says holds the launched activity, the only process of the app's uid, and it started inside the launch
+ * command's window (boot clock before and after `am start -W`, 10 ms ticks either side). Otherwise why not.
  */
 export function verifiedStart(launch: {
   pkg: string;
   ticks: number | undefined;
   hz: number;
   window: { from: number | undefined; to: number | undefined };
-  processes: readonly string[];
+  activity: { pid: number; uid: number } | undefined;
+  processes: readonly { pid: number; name: string }[];
 }): { bootStart: number } | { startRefusal: string } {
-  const { pkg, ticks, hz, window, processes } = launch;
-  if (processes.length !== 1 || processes[0] !== pkg)
-    return { startRefusal: `the package ran ${processes.length} processes (${processes.join(', ')}), not just ${pkg}` };
+  const { pkg, ticks, hz, window, activity, processes } = launch;
+  if (!activity) return { startRefusal: `Activity Manager shows no activity of ${pkg}` };
+  if (processes.length !== 1 || processes[0]?.pid !== activity.pid)
+    return {
+      startRefusal: `the app's uid ran ${processes.length} processes (${processes.map((p) => p.name).join(', ')}), not just the launched activity's (pid ${activity.pid})`,
+    };
   if (ticks === undefined || !hz || window.from === undefined || window.to === undefined)
     return { startRefusal: 'no process start or launch window was read' };
   const start = (ticks * 1000) / hz;
@@ -392,7 +405,9 @@ function device(
       // The boot clock (/proc/uptime) on both sides of the launch command: the window its process must start in.
       const out = await shell(`cat /proc/uptime; am start -W -n ${await component(pkg)}; cat /proc/uptime`);
       const { totalTime } = parseAmStart(out);
-      const pid = Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
+      // The process Activity Manager says holds the launched activity, and every process of the app's uid.
+      const top = topActivity(await shell(`dumpsys activity top | grep -E '^ *ACTIVITY ${pkg}/' || true`), pkg);
+      const pid = top?.pid ?? Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
       if (!pid) throw new Error(`${pkg} is not running after am start: ${out.trim()}`);
       // TotalTime counts from the intent; the process starts a few ms later. Marks are timed from the intent
       // (ActivityTaskManager's START line), as Android's own TTID is.
@@ -401,8 +416,8 @@ function device(
       ).trim();
       const t = Number(/^\s*(\d+\.\d+)/.exec(startLine)?.[1]);
       const offset = await clockOffset(shell);
-      const [hz = '', stat = '', ...names] = (
-        await shell(`getconf CLK_TCK; cat /proc/${pid}/stat 2>/dev/null || echo; ps -A -o NAME=`)
+      const [hz = '', stat = '', ...rows] = (
+        await shell(`getconf CLK_TCK; cat /proc/${pid}/stat 2>/dev/null || echo; ps -A -o UID=,PID=,NAME=`)
       ).split('\n');
       const uptimes = [...out.matchAll(/^\s*(\d+\.\d+)\s+\d+\.\d+\s*$/gm)].map((m) => Number(m[1]) * 1000);
       const start = verifiedStart({
@@ -410,7 +425,11 @@ function device(
         ticks: startTicks(stat, pid),
         hz: Number(hz),
         window: { from: uptimes[0], to: uptimes.at(-1) },
-        processes: names.map((n) => n.trim()).filter((n) => n === pkg || n.startsWith(`${pkg}:`)),
+        activity: top,
+        processes: rows.flatMap((r) => {
+          const [uid, p, process] = r.trim().split(/\s+/);
+          return top && Number(uid) === top.uid ? [{ pid: Number(p), name: process ?? '' }] : [];
+        }),
       });
       return {
         t0: Number.isFinite(t) && t * 1000 >= before + offset - 5000 ? t * 1000 - offset : before,

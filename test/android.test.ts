@@ -6,6 +6,7 @@ import {
   parseMeminfo,
   refreshPeriod,
   startTicks,
+  topActivity,
   verifiedStart,
 } from '../src/android.ts';
 
@@ -47,13 +48,15 @@ test("a process's start: /proc/<pid>/stat field 22, after a name that may hold s
   expect(startTicks('', 4242)).toBeUndefined();
 });
 
-test("a process start counts only inside its launch window, from the package's one default process", () => {
+test("a process start counts only inside its launch window, from the launched activity's process alone", () => {
+  const app = { pid: 7655, name: 'dev.example.app' };
   const launch = {
     pkg: 'dev.example.app',
     ticks: 22_071,
     hz: 100,
     window: { from: 220_600, to: 224_190 },
-    processes: ['dev.example.app'],
+    activity: { pid: 7655, uid: 10214 },
+    processes: [app],
   };
   expect(verifiedStart(launch)).toEqual({ bootStart: 220_710 });
   // A process forked before the launch (a pre-started zygote worker, an earlier run).
@@ -61,10 +64,15 @@ test("a process start counts only inside its launch window, from the package's o
     startRefusal:
       'the process started -10600 ms from the launch command, outside its 3590 ms window (a process from before the launch)',
   });
-  expect(verifiedStart({ ...launch, processes: ['dev.example.app', 'dev.example.app:ui'] })).toHaveProperty(
+  // A second process of the uid, by any name (a `:ui` suffix or a global one).
+  expect(verifiedStart({ ...launch, processes: [app, { pid: 7700, name: 'dev.example.ui' }] })).toHaveProperty(
     'startRefusal',
   );
-  expect(verifiedStart({ ...launch, processes: ['dev.example.app:ui'] })).toHaveProperty('startRefusal');
+  // The activity runs in another process than the one read.
+  expect(verifiedStart({ ...launch, processes: [{ pid: 7700, name: 'dev.example.app:ui' }] })).toHaveProperty(
+    'startRefusal',
+  );
+  expect(verifiedStart({ ...launch, activity: undefined })).toHaveProperty('startRefusal');
   expect(verifiedStart({ ...launch, ticks: undefined })).toHaveProperty('startRefusal');
 });
 
@@ -91,4 +99,13 @@ test('the refresh period: one supported rate; multi-rate and adaptive displays r
   );
   expect(refreshPeriod(bare, 33)).toBeCloseTo(16.6667, 3);
   expect(refreshPeriod('no displays', 36)).toMatch(/lists no refresh rates/);
+});
+
+test('the launched activity from dumpsys activity top (API 36): its pid and uid', () => {
+  const out = [
+    '  ACTIVITY dev.example.launcher/.Home 2c0061a pid=1094 userId=0 uid=10185 displayId=0(type=INTERNAL)',
+    '  ACTIVITY dev.example.app/.MainActivity c4a7e48 pid=7655 userId=0 uid=10214 displayId=0(type=INTERNAL)',
+  ].join('\n');
+  expect(topActivity(out, 'dev.example.app')).toEqual({ pid: 7655, uid: 10214 });
+  expect(topActivity(out, 'dev.example')).toBeUndefined();
 });
