@@ -228,6 +228,9 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
       if (startedAt === undefined) throw new Error('simctl recordVideo did not start within 5 s');
       return {
         startedAt,
+        async screenshot(png) {
+          await simctl('io', udid, 'screenshot', png);
+        },
         async stop() {
           await stop(child);
           return path;

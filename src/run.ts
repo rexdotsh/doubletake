@@ -26,6 +26,7 @@ import {
   VIDEO_FPS,
   decodeFrames,
   decodeTimed,
+  lostEnd,
   transition,
   visualTimes,
 } from './visual.ts';
@@ -201,9 +202,12 @@ async function analyseVideo(
   bench: Bench,
   c: Case,
   action: number,
-  taps?: Tap[],
+  taps: Tap[] | undefined,
+  video: string | undefined,
 ): Promise<Pick<RunResult, 'video' | 'taps'>> {
   const launchCase = caseKind(c) === 'launch';
+  const still = recording.screenshot && video ? `${video}.end.png` : undefined;
+  if (still) await recording.screenshot?.(still);
   // The recorder writes a frame only on a change: the screen stays as its last frame until the recording stops.
   const stoppedAt = Date.now();
   const file = await recording.stop().catch((error: unknown) => {
@@ -211,9 +215,23 @@ async function analyseVideo(
       `the recording could not be stopped: ${error instanceof Error ? error.message : String(error)}`,
     );
   });
-  const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
   const frames = await decodeFrames(file);
   const seconds = frames.length / VIDEO_FPS;
+  const [shot] = still ? await decodeFrames(still) : [];
+  const last = frames.at(-1);
+  if (shot && last && lostEnd(last, shot, bench.ignore)) {
+    // Under load the simulator's recorder can drop its last frames when stopped: nothing timed on it would stand.
+    refuse(
+      refused,
+      [
+        ...(launchCase ? ['launch.visual'] : []),
+        ...[...TRANSITION_METRICS, ...INTERACTION_METRICS].filter((m) => declares(c, [m])),
+      ],
+      `VideoTruncated: the recording's last frame is not the screen it stopped on (its recorder dropped its end, as it can under load), so nothing on it can be timed`,
+    );
+    return { video: { file, first: 0, seconds } };
+  }
+  const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
   let events: Transition['events'] | undefined;
   if (declares(c, TRANSITION_METRICS)) {
     // Without a video clock the clip starts a second before the action, so all of it is the transition.
@@ -575,7 +593,7 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
   }
   const { recording, action, probe, taps, responses: traced, window, threads, clock } = outcome;
   const shot = recording
-    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps)
+    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps, ctx.video)
     : undefined;
   return {
     values,

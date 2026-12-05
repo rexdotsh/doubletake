@@ -49,6 +49,8 @@ export interface Recording {
   readonly startedNear?: number;
   /** Stops recording and returns the local path of the video. */
   stop(): Promise<string>;
+  /** A screenshot of the screen now, as a PNG at `path`: taken right before `stop`, to check the video's end. */
+  screenshot?(path: string): Promise<void>;
 }
 
 export interface Device {

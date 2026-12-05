@@ -207,6 +207,21 @@ export function transition(frames: readonly Uint8Array[], ignore: readonly Regio
 export const VIDEO_FPS = FPS;
 
 /**
+ * The top of the screen (status bar, Dynamic Island) is left out: the simulator's recordings draw the island,
+ * its screenshots do not, and taking one blinks it off in the recording.
+ */
+const STATUS_BAND: Region = [0, 0, 1, 0.07];
+
+/**
+ * Whether a recording lost its end: its last frame (the screen until the recorder stopped, since it writes a
+ * frame only on a change) differs from a screenshot taken right before the stop. Frame times cannot tell: a
+ * still screen writes no frames either.
+ */
+export function lostEnd(last: Uint8Array, still: Uint8Array, ignore: readonly Region[] = []): boolean {
+  return changed(last, still, mask([...ignore, STATUS_BAND]));
+}
+
+/**
  * From the first frame after `from` (ms into the video: the launch command) that differs from the frame at
  * `from`, to the frame after which every frame stays within 1% of the last one (visually complete). Times in
  * ms from the start of the video. `tail` is how long the screen must stay unchanged at the end to stand.

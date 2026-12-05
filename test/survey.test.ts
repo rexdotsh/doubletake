@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { parseGfxinfo } from '../src/android.ts';
 import { allSteps, validate } from '../src/bench.ts';
-import { transition } from '../src/visual.ts';
+import { lostEnd, transition } from '../src/visual.ts';
 
 const W = 72;
 const H = 156;
@@ -115,4 +115,23 @@ test('a recording still changing at its end is not settled', () => {
   const t = transition(Array.from({ length: 90 }, (_, i) => frame(i % 2 ? 70 : 130)));
   expect(t.settled).toBe(false);
   expect(transition([...hold(frame(20), 30), ...hold(frame(90), 40)]).settled).toBe(true);
+});
+
+test("a recording whose last frame is not the screen it stopped on lost its end; an ignored region doesn't count", () => {
+  const screen = frame(200, (x, y) => (y < 40 ? 20 : undefined));
+  expect(lostEnd(screen, screen)).toBe(false);
+  // The top band flipped dark → light in the frames the recorder dropped.
+  const moved = frame(200);
+  expect(lostEnd(screen, moved)).toBe(true);
+  expect(lostEnd(screen, moved, [[0, 0, 1, 40 / H + 0.01]])).toBe(false);
+  // Nor is the status band: recordings draw the Dynamic Island, screenshots do not.
+  const island = frame(200, (x, y) => (y > 1 && y < 9 && x > 20 && x < 52 ? 0 : undefined));
+  expect(lostEnd(frame(200), island)).toBe(false);
+  // Compression-sized differences are not a lost end.
+  expect(
+    lostEnd(
+      screen,
+      frame(205, (x, y) => (y < 40 ? 26 : undefined)),
+    ),
+  ).toBe(false);
 });

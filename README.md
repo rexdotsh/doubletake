@@ -219,6 +219,8 @@ mark('home_interactive');
 | `probe.commits`, `probe.renders`                      | both, probe | React commits and component renders in the window (the app probe: CDP or a bridge)                                                                                                                                                                                                                                                       |
 | `probe.requests`, `probe.duplicates`, `probe.bytes`   | both, probe | requests started in the window, repeats of an earlier one (method, URL, query, body), response bytes                                                                                                                                                                                                                                     |
 
+On the iOS Simulator every recording is checked before anything is timed on it: a screenshot taken right before the recorder stops must match the video's last frame (the status bar and Dynamic Island left out, which recordings draw and screenshots do not). Under load the recorder can drop its last frames; such a run refuses its video metrics (`VideoTruncated`) instead of timing them from a video that ends early.
+
 ## Profiles
 
 `--profile` answers "where did the time go?" next to "is head faster?". After a case's timed pairs it runs profiled pairs (6 by default, `--profile-pairs`), in the same alternating order, each block a discarded warm run and one profiled run, so profiling never touches a timed run. `--pairs 0 --profile` profiles only; `check --profile` profiles head once per case.
