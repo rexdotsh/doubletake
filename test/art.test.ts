@@ -16,7 +16,12 @@ const DUMP = `[dev.example.app]
 `;
 
 const split = (base: string, feature: string) =>
-  `[dev.example.app]\n  path: /data/app/x/base.apk\n    arm64: [status=${base}] [reason=cmdline]\n  path: /data/app/x/split_feature.apk\n    arm64: [status=${feature}] [reason=cmdline]\nDexopt state for secondary dex files:\n  /data/user/0/dev.example.app/code_cache/x.dex\n    arm64: [status=run-from-apk]\n`;
+  `[dev.example.app]\n  path: /data/app/x/base.apk\n    arm64: [status=${base}] [reason=cmdline]\n  path: /data/app/x/split_feature.apk\n    arm64: [status=${feature}] [reason=cmdline]\nknown secondary dex files:\n  /data/user/0/dev.example.app/code_cache/x.dex\n    arm64: [status=run-from-apk]\n`;
+
+test('a package or path named secondary is not the secondary-dex header', () => {
+  const dump = `[dev.example.secondary]\n  path: /data/app/~~a==/dev.example.secondary-b==/base.apk\n    arm64: [status=speed-profile] [reason=cmdline] [primary-abi]\n`;
+  expect(parseDexoptStatus(dump, 'dev.example.secondary')).toBe('speed-profile');
+});
 
 test('ART status: the package section only, its filters joined when they differ', () => {
   expect(parseDexoptStatus(DUMP, 'dev.example.app')).toBe('verify');

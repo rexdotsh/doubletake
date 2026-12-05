@@ -74,7 +74,8 @@ export function parseDexoptStatus(out: string, pkg: string): string | undefined 
   const rows: string[] = [];
   let file = '';
   for (const line of lines.slice(from + 1)) {
-    if (/^\s*\[[\w.]+\]\s*$/.test(line) || /secondary/i.test(line)) break;
+    // ART's dump heads the app's run-time dex files `known secondary dex files:` (DumpHelper.java).
+    if (/^\s*\[[\w.]+\]\s*$/.test(line) || line.trim() === 'known secondary dex files:') break;
     const path = /^\s*path:\s*(\S+)/.exec(line)?.[1];
     if (path) file = path.split('/').at(-1) ?? path;
     const abi = /^\s*([\w-]+):\s*\[status=([\w-]+)\]/.exec(line);
