@@ -55,10 +55,20 @@ export function others(
 
 export async function snapshot(isDevice: (command: string, pid: number) => boolean): Promise<CpuSnapshot> {
   // `comm` (the executable's path, last so it may hold spaces) names a program; `command` adds its arguments.
-  const [all, comm] = await Promise.all([
+  const background = process.env.DOUBLETAKE_IGNORE_BACKGROUND === '1';
+  const [all, comm, pri] = await Promise.all([
     run('ps', ['-Ao', 'pid=,ppid=,etime=,time=,command=']),
     run('ps', ['-Ao', 'pid=,comm=']),
+    background ? run('ps', ['-Ao', 'pid=,pri=']) : Promise.resolve({ stdout: '' }),
   ]);
+  // DOUBLETAKE_IGNORE_BACKGROUND=1: processes at macOS's background QoS (priority 4, e.g. `taskpolicy -b` builds)
+  // aren't counted: the scheduler keeps them off the cores the app under test runs on. Validate with A/A runs.
+  const backgroundPids = new Set(
+    pri.stdout.split('\n').flatMap((line) => {
+      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+      return match && Number(match[2]) <= 4 ? [Number(match[1])] : [];
+    }),
+  );
   const exe = new Map(
     comm.stdout.split('\n').flatMap((line) => {
       const match = /^\s*(\d+)\s+(.*)$/.exec(line);
@@ -66,7 +76,7 @@ export async function snapshot(isDevice: (command: string, pid: number) => boole
     }),
   );
   const at = Date.now();
-  const mine = others(parsePs(all.stdout), process.pid, isDevice);
+  const mine = others(parsePs(all.stdout), process.pid, isDevice).filter((p) => !backgroundPids.has(p.pid));
   return {
     at,
     procs: new Map(
