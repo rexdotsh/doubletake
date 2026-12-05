@@ -95,7 +95,14 @@ const busyWith = (top: Others['top']) =>
 /** Other processes using more than this share of the host's cores compete with the app for CPU. */
 const BUSY_SHARE = 0.5;
 
-const limit = () => cpus().length * BUSY_SHARE;
+/**
+ * The cores other processes may use before a block waits or is refused: half the host's, or `DOUBLETAKE_BUSY_LIMIT`
+ * (cores) where A/A runs showed a larger host stays clean with more beside it.
+ */
+export const limit = () => {
+  const set = Number(process.env.DOUBLETAKE_BUSY_LIMIT);
+  return Number.isFinite(set) && set > 0 ? Math.min(set, cpus().length) : cpus().length * BUSY_SHARE;
+};
 
 const isDevice = (o: Pick<BenchOptions, 'device'>) => (command: string, pid: number) =>
   o.device.isHostProcess(command, pid);
