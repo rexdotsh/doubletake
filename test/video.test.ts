@@ -5,8 +5,10 @@ import { join } from 'node:path';
 import { sideBySide } from '../src/video.ts';
 
 const dirs: string[] = [];
+const ffmpegBefore = process.env.DOUBLETAKE_FFMPEG;
 afterEach(() => {
-  delete process.env.DOUBLETAKE_FFMPEG;
+  if (ffmpegBefore === undefined) delete process.env.DOUBLETAKE_FFMPEG;
+  else process.env.DOUBLETAKE_FFMPEG = ffmpegBefore;
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
