@@ -58,6 +58,8 @@ export interface Recording {
   readonly bootToHost?: number;
   /** Stops recording and returns the local path of the video. */
   stop(): Promise<string>;
+  /** Why the recording no longer shows the app (it moved to another display: a foldable opened), if it does not. */
+  moved?(): Promise<string | undefined>;
 }
 
 export interface Device {
