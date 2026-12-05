@@ -292,6 +292,7 @@ Exit codes: 0 done, 1 error, 4 a primary or a whole case was refused (a busy hos
 - `<app>` is a `.app` built for the simulator, an `.apk`, or `installed:<bundle id>`.
 - `--host "ssh mac" --host-init ". ~/env.sh"` runs the whole bench on that machine: the CLI, the bench folder and the builds go over (builds once per content hash), the experiment comes back. Timestamps never cross SSH. `host:<path>` names a build already there.
 - `--queue <duration>`: how long the whole bench may wait for a quiet host (30 minutes by default).
+- `DOUBLETAKE_IGNORE_BACKGROUND=1` (environment, macOS host): processes at background QoS (priority 4, such as builds run under `taskpolicy -b`) don't count towards the busy limit. Enable it only where A/A runs with such a build beside them stay clean.
 - `DOUBLETAKE_BUSY_LIMIT=<cores>` (environment, on the host that runs the device): how many cores other processes may use before a block waits or is refused (default half the cores). Raise it only where A/A runs (the same build on both sides) stay clean at that load.
 - `--side-by-side` (iOS) installs both builds as copies under `<bundle id>.doubletakebase` and `.doubletakehead`, ad-hoc signed without entitlements; both copies are uninstalled first, so each experiment starts from empty containers, and no block reinstalls. Apps with extensions and benches with deep links are refused (both copies claim the same URL schemes).
 - `--video <case>` films one more run per side after the pairs (never a timed one) and puts them side by side with a shared timer.

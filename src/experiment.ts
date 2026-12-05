@@ -8,7 +8,15 @@ import { Refusal } from './device.ts';
 import { isCount, metricInfo } from './metrics.ts';
 import { openProbe } from './adapter.ts';
 import { PROBE_METRICS, type ProbeDetail, typical } from './probe.ts';
-import { addByProgram, coresBetween, type Others, snapshot, summarize, watchOthers } from './host.ts';
+import {
+  addByProgram,
+  coresBetween,
+  ignoringBackground,
+  type Others,
+  snapshot,
+  summarize,
+  watchOthers,
+} from './host.ts';
 import { type ProfileSettings, profileCase } from './profile/session.ts';
 import { INTERACTION_METRICS } from './interaction.ts';
 import { RecorderStuck, type RunResult, filmed, runOnce } from './run.ts';
@@ -156,7 +164,7 @@ async function watched<T>(o: Pick<BenchOptions, 'device' | 'dir'>, at: object, m
   const save = (others: Others, failed: boolean) =>
     appendFile(
       join(o.dir, 'blocks.ndjson'),
-      `${JSON.stringify({ ...at, started, ended: Date.now(), ...(failed && { failed }), others_mean_cores: round2(others.mean), others_busiest_5s_cores: round2(others.busiest), others_top: others.top.map((t) => ({ name: t.name, cores: round2(t.cores) })), others_busiest_top: others.busiestTop.map((t) => ({ name: t.name, cores: round2(t.cores) })), cores: cpus().length, busy_limit: limit() })}\n`,
+      `${JSON.stringify({ ...at, started, ended: Date.now(), ...(failed && { failed }), others_mean_cores: round2(others.mean), others_busiest_5s_cores: round2(others.busiest), others_top: others.top.map((t) => ({ name: t.name, cores: round2(t.cores) })), others_busiest_top: others.busiestTop.map((t) => ({ name: t.name, cores: round2(t.cores) })), cores: cpus().length, busy_limit: limit(), ...(ignoringBackground() && { ignore_background: true }) })}\n`,
     );
   const result = await measure().catch(async (error: unknown) => {
     await watch
