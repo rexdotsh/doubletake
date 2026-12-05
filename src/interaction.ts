@@ -20,12 +20,9 @@ const STILL_MS = 300;
  */
 export type Change = { begun: number; shown: number; unverified?: true };
 /** One tap: ms from its touch-down to its first visible change, and to the last change before the screen held still. */
-export type Response = { first: number; settle?: number };
-/**
- * Each UI-driving thing a timed window did, in order: a tap or swipe (a gesture), or another step that can move
- * the screen (launch, open, maestro, shell…), with when its command began and returned (host clock).
- */
-export type Input = { kind: 'tap' | 'swipe' | 'step'; start?: number; done?: number };
+export type Response = { first: number; settle?: number; unknown?: true };
+/** A tap sent in a timed window, in order, with when its command began and returned (host clock). */
+export type Input = { start?: number; done?: number };
 /** A tap to time: its touch-down, and where its answer must have shown by (the next action, or the window's end). */
 export type Tap = { at: number; until: number };
 
@@ -42,18 +39,22 @@ export function percentile(values: readonly number[], p: number): number {
  */
 export function responses(taps: readonly Tap[], changes: readonly Change[]): Response[] {
   return taps.map(({ at: tap, until }, k) => {
-    if (changes.some((c) => c.unverified && c.begun >= tap && c.begun < until))
+    const unverified = changes.filter((c) => c.unverified && c.begun >= tap && c.begun < until);
+    const inWindow = changes.filter((c) => !c.unverified && c.begun >= tap && c.shown > tap && c.shown <= until);
+    const [head] = inWindow;
+    // An unconfirmed frame presents no earlier than it began: one begun before the first confirmed present could
+    // have been the answer.
+    if (unverified.some((c) => !head || c.begun < head.shown))
       throw new Refusal(
         'UnknownPresent',
         `tap ${k + 1} of ${taps.length}: the app drew a frame whose present time the trace could not confirm, so its first change cannot be timed`,
       );
-    const inWindow = changes.filter((c) => !c.unverified && c.begun >= tap && c.shown > tap && c.shown <= until);
-    const [head] = inWindow;
     if (!head)
       throw new Refusal(
         'NoResponse',
         `tap ${k + 1} of ${taps.length} changed nothing on screen before the next action or the end of the run: does it hit a control, and is the step after it long enough?`,
       );
+    if (unverified.length) return { first: head.shown - tap, unknown: true };
     let last = head.shown;
     for (const c of inWindow) {
       if (c.shown - last >= STILL_MS) break;
@@ -82,8 +83,12 @@ export function interactionValues(
   else
     refused['interaction.p95'] =
       `TailTooShort: ${n} tap${n === 1 ? '' : 's'} in the run; a 95th percentile needs at least ${MIN_TAIL} (repeat the tap)`;
+  const unknown = measured.findIndex((r) => r.unknown);
   const unsettled = measured.findIndex((r) => r.settle === undefined);
-  if (unsettled < 0) values['interaction.settle'] = median(measured.map((r) => r.settle ?? 0));
+  if (unknown >= 0)
+    refused['interaction.settle'] =
+      `UnknownPresent: after tap ${unknown + 1} the app drew a frame whose present time the trace could not confirm, so when the screen settled cannot be timed`;
+  else if (unsettled < 0) values['interaction.settle'] = median(measured.map((r) => r.settle ?? 0));
   else
     refused['interaction.settle'] =
       `NotSettled: after tap ${unsettled + 1} the screen was still changing ${STILL_MS} ms before the next tap or the end: leave more time between taps, or ignore the animating region`;
@@ -93,72 +98,50 @@ export function interactionValues(
 const LOG_LAG_MS = 50;
 
 /**
- * The taps among `inputs`, from the app's touch dispatch times (host clock, sorted). UIKit's line does not say
- * the phase, so the pairing is strict: a dispatch belongs to the action whose command was running, or had
- * returned at most LOG_LAG_MS before; one that fits two actions refuses; and a tap must own exactly two, its
- * down and its up, else a late up could pass for the next tap's down. A tap is answered by the next action's
- * start, the last one by `end`.
+ * Each tap's touch-down, from the app's touch dispatch times (host clock, sorted). UIKit's line does not say the
+ * phase, so the rule is strict and the run holds only taps (the bench validator says so): each tap's span is
+ * its command's start to LOG_LAG_MS after it returned; a tap counts only with exactly two touches in its span
+ * (its down and its up), spans must not overlap, and no touch may fall between them. Touches outside the first
+ * span's start and the last one's end are not the run's. A tap is answered by the next tap's start, the last
+ * one by `end`.
  */
 export function touchDowns(dispatches: readonly number[], inputs: readonly Input[], end: number): Tap[] {
   const spans = inputs.map(({ start, done }) => {
-    if (start === undefined || done === undefined) throw new Error('an action sent in the window has no times');
+    if (start === undefined || done === undefined) throw new Error('a tap sent in the window has no times');
     return [start, done + LOG_LAG_MS] as const;
   });
-  const owner = dispatches.map((t) => {
-    const fits = spans.flatMap(([from, to], k) => (t > from && t <= to ? [k] : []));
-    if (fits.length > 1)
+  for (let k = 1; k < spans.length; k++)
+    if (get(spans, k)[0] < get(spans, k - 1)[1])
       throw new Refusal(
         'AmbiguousTouch',
-        `a touch the app logged fits actions ${fits.map((k) => k + 1).join(' and ')}: leave a sleep between them`,
+        `taps ${k} and ${k + 1} were sent ${LOG_LAG_MS} ms apart or less: leave a sleep between taps`,
       );
-    return fits[0];
-  });
-  return inputs.flatMap((input, k) => {
-    if (input.kind !== 'tap') return [];
-    const own = dispatches.filter((_, i) => owner[i] === k);
+  const [first, last] = [spans[0], spans.at(-1)];
+  if (!first || !last) return [];
+  const captured = dispatches.filter((t) => t > first[0] && t <= last[1]);
+  const inGap = captured.find((t) => !spans.some(([from, to]) => t > from && t <= to));
+  if (inGap !== undefined)
+    throw new Refusal('LateTouch', `the app logged a touch between two taps' spans: whose touch it was cannot be told`);
+  return spans.map(([from, to], k) => {
+    const own = captured.filter((t) => t > from && t <= to);
     const [at] = own;
-    if (at === undefined)
+    if (at === undefined || own.length !== 2)
       throw new Refusal(
-        'NoTouch',
-        `the app logged no touch for action ${k + 1}, a tap: a system prompt covered it, or another app was in front`,
+        own.length ? 'UnpairedTouch' : 'NoTouch',
+        `tap ${k + 1} has ${own.length} touch${own.length === 1 ? '' : 'es'} logged in its span, not a down and an up: a system prompt covered it, another app was in front, or its log came late`,
       );
-    if (own.length !== 2)
-      throw new Refusal(
-        'UnpairedTouch',
-        `action ${k + 1}, a tap, has ${own.length} touches logged while it ran, not a down and an up: leave a sleep after each tap`,
-      );
-    return [{ at, until: inputs[k + 1]?.start ?? end }];
+    return { at, until: inputs[k + 1]?.start ?? end };
   });
 }
 
-/**
- * The taps among `inputs`, from every gesture's touch-down in order (one per tap or swipe). A tap is answered
- * by the next gesture's touch-down, or by the next step's start (`toTrace` maps a host time onto the trace's
- * clock), the last one by `cutoff`.
- */
-export function tapDowns(
-  gestureDowns: readonly number[],
-  inputs: readonly Input[],
-  cutoff: number,
-  toTrace: (host: number) => number,
-): Tap[] {
-  const gestures = inputs.filter((i) => i.kind !== 'step').length;
-  if (gestureDowns.length !== gestures)
+/** Each tap's touch-down from the input trace, in order (the run holds only taps): answered by the next one, the last by `cutoff`. */
+export function tapDowns(downs: readonly number[], inputs: readonly Input[], cutoff: number): Tap[] {
+  if (downs.length !== inputs.length)
     throw new Refusal(
       'InputMismatch',
-      `the input trace has ${gestureDowns.length} touch-down${gestureDowns.length === 1 ? '' : 's'} for ${gestures} tap${gestures === 1 ? '' : 's'} and swipe${gestures === 1 ? '' : 's'} sent: something else touched the screen, or the trace lost events`,
+      `the input trace has ${downs.length} touch-down${downs.length === 1 ? '' : 's'} for ${inputs.length} tap${inputs.length === 1 ? '' : 's'} sent: something else touched the screen, or the trace lost events`,
     );
-  let g = 0;
-  return inputs.flatMap((input, k) => {
-    if (input.kind === 'step') return [];
-    const at = get(gestureDowns, g++);
-    if (input.kind !== 'tap') return [];
-    const next = inputs[k + 1];
-    if (!next) return [{ at, until: cutoff }];
-    if (next.kind !== 'step') return [{ at, until: get(gestureDowns, g) }];
-    if (next.start === undefined) throw new Error('a step in the window has no start time');
-    return [{ at, until: toTrace(next.start) }];
-  });
+  return downs.map((at, k) => ({ at, until: downs[k + 1] ?? cutoff }));
 }
 
 /**

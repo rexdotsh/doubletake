@@ -288,6 +288,14 @@ function parseCase(value: unknown, where: string): Case {
   if (declared.some((m) => typeof m === 'string' && m.startsWith('interaction.'))) {
     const taps = tapCount(run ?? []);
     if (!taps) throw new Error(`${where}: interaction.* metrics need a run case whose run taps`);
+    // Each tap is told apart by when its command ran (iOS logs touches without their phase): nothing else may touch.
+    const other = allSteps(run ?? []).find(
+      (s) => typeof s === 'string' || !('tap' in s || 'sleep' in s || 'wait' in s),
+    );
+    if (other)
+      throw new Error(
+        `${where}: a case with interaction.* metrics runs only taps, sleeps and waits (found ${typeof other === 'string' ? other : Object.keys(other)[0]})`,
+      );
     // On iOS they come from a recording of every run: a timing primary must not sit in filmed blocks.
     if (typeof c.primary !== 'string' || !c.primary.startsWith('interaction.'))
       throw new Error(
