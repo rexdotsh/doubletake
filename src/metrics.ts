@@ -53,6 +53,31 @@ export const METRICS: Record<string, MetricInfo> = {
     source: "the app's CPU time per second while it sits on a screen untouched",
     platforms: both,
   },
+  'cpu.js': {
+    unit: 'ms',
+    better: 'lower',
+    source:
+      "the JS thread's CPU time over the run (`mqt_v_js`/`mqt_js` on Android, `com.facebook.react.runtime.JavaScript` or the bridge's on iOS), Hermes's GC on it included",
+    platforms: both,
+  },
+  'cpu.ui': {
+    unit: 'ms',
+    better: 'lower',
+    source: "the main (UI) thread's CPU time over the run",
+    platforms: both,
+  },
+  'cpu.render': {
+    unit: 'ms',
+    better: 'lower',
+    source: "Android's `RenderThread` CPU time over the run (iOS draws in a render server outside the app)",
+    platforms: ['android'],
+  },
+  'cpu.gc': {
+    unit: 'ms',
+    better: 'lower',
+    source: "Hermes's background GC thread (`hades`) CPU time over the run; its work on the JS thread is in `cpu.js`",
+    platforms: both,
+  },
   'memory.peak': {
     unit: 'MiB',
     better: 'lower',

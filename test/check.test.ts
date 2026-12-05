@@ -38,6 +38,7 @@ test('a filmed run that fails stops its recorder before the error goes on', asyn
     terminate: async () => undefined,
     launch: async () => ({ t0: Date.now(), pid: 1 }),
     cpuMs: async () => 0,
+    threads: async () => [],
     memory: async () => ({}),
     logs: async () => tap,
     clockOffset: async () => 0,

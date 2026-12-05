@@ -43,7 +43,7 @@ test/            bun tests
 - **Measure on the machine with the device.** With `--host`, the whole bench runs on that host; SSH never sits between a launch and its timestamps.
 - **Timing and filming never share a block.** A filmed side-by-side comes from extra blocks after the timed pairs. A case whose primary is a visual metric records every run on both sides and says so.
 - **Pairs alternate** base, head, then head, base, after one discarded warm-up block per side, so drift and warm caches hit both sides alike.
-- **One primary per case**, declared before the run. Secondaries get verdict words only after the primary decided, with Holm correction.
+- **One primary per case**, declared before the run. Secondaries get verdict words only after the primary decided, at a Bonferroni level.
 - **Generic.** No product's names, ids, paths or quirks in code, docs or tests. They belong in the app's own bench file.
 - Zero runtime dependencies. Node built-ins only in `src/`, no `Bun.*` at runtime (the CLI runs on Node 22.18+ on the device host); the SDK uses only what Hermes has.
 

@@ -5,6 +5,7 @@ import { Refusal } from './device.ts';
 import { countersIn, marksIn, ofProcess } from './events.ts';
 import { type FlowState, launch, runSteps } from './flow.ts';
 import { PROBE_METRICS, type ProbeDetail, type ProbeSession, probeValues } from './probe.ts';
+import { THREAD_METRICS, threadCpu } from './threads.ts';
 import { phaseMetric, phaseRefusal, phasesOf } from './timeline.ts';
 import { sleep } from './sh.ts';
 import { type Region, type Transition, VIDEO_FPS, decodeFrames, transition, visualTimes } from './visual.ts';
@@ -68,8 +69,9 @@ const UI_FRAME_METRICS = [
 const VISUAL = ['launch.visual', 'visual.flashes', 'visual.freeze', 'visual.jumps'];
 const TRANSITION_METRICS = ['visual.flashes', 'visual.freeze', 'visual.jumps'];
 
-const declares = (c: Case, metrics: readonly string[]) =>
-  [c.primary, ...(c.metrics ?? [])].some((m) => metrics.includes(m));
+const declared = (c: Case, metrics: readonly string[]) =>
+  [c.primary, ...(c.metrics ?? [])].filter((m) => metrics.includes(m));
+const declares = (c: Case, metrics: readonly string[]) => declared(c, metrics).length > 0;
 
 /** A visual metric needs a recording of every run; so does a run asked to be filmed. */
 export function filmed(c: Case): boolean {
@@ -125,6 +127,11 @@ function addSdk(values: RunValues, refused: Record<string, string>, ctx: RunCont
       ['react.commits', 'react.render'],
       'NoProfiler: no React Profiler commits (a release build, or no onRender)',
     );
+}
+
+function addThreads(values: RunValues, refused: Record<string, string>, got: ReturnType<typeof threadCpu>): void {
+  Object.assign(values, got.values);
+  Object.assign(refused, got.refused);
 }
 
 async function addMemory(values: RunValues, ctx: RunContext, pid: number): Promise<void> {
@@ -268,6 +275,9 @@ async function launchRun(
   await ctx.profile?.stop(state);
   values['cpu.time'] = await device.cpuMs(launched.pid);
   const end = Date.now() + ctx.offset;
+  const threads = declared(c, THREAD_METRICS);
+  if (threads.length)
+    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(launched.pid)));
   await sleep(DRAIN_MS);
   await addMemory(values, ctx, launched.pid);
   addSdk(values, refused, ctx, { from: start, to: end, launched: start, pid: launched.pid });
@@ -294,6 +304,10 @@ async function windowRun(
   const recording = ctx.video ? await device.record(ctx.video) : undefined;
   filming.recording = recording;
   if (recording) await sleep(1000);
+  // Thread reads stay outside the probe's and the frame counters' spans, which other metrics are measured over;
+  // the probe's own calls to the app then fall inside the thread window, alike on both sides.
+  const threads = declared(c, THREAD_METRICS);
+  const threadsBefore = threads.length ? await device.threads(pid) : [];
   const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
   // A counter's snapshot is taken somewhere inside its adb call: time it at the call's midpoint.
   const resetAt = Date.now();
@@ -314,6 +328,8 @@ async function windowRun(
   const framesTo = (readAt + Date.now()) / 2;
   const span = { from: start + ctx.offset, to: end + ctx.offset };
   const probed = probe?.ok ? await probeCall(() => ctx.probe?.read(span), refused) : undefined;
+  if (threads.length)
+    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(pid), threadsBefore));
   if (probed?.value) {
     const got = probed.value;
     for (const [m, v] of Object.entries(probeValues(got.detail))) if (!got.refused[m]) values[m] = v;
