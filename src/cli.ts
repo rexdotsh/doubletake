@@ -54,6 +54,7 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   <app>     a .app (iOS Simulator) or .apk (Android) build, installed:<bundle id>, or with --host,
             host:<path> for a build already on that machine
   --case <name>           only this case (repeatable)
+  --quick                 only the bench file's first case (unless --case): a first signal in minutes, then the full run
   --pairs auto|<n>        auto: planned looks at 8, 12, 18, 26, 40 pairs (default); n: one look at n
   --runs <n>              measured runs per block (default: the bench file's, else 3)
   --warmup <n>            discarded runs at the start of each block (default 1)
@@ -102,6 +103,7 @@ type Flags = {
   queue?: string;
   compile?: string;
   'side-by-side'?: boolean;
+  quick?: boolean;
   'fail-on-regression'?: boolean;
   profile?: boolean;
   'profile-pairs'?: string;
@@ -139,6 +141,7 @@ const OPTIONS = {
   queue: { type: 'string' },
   compile: { type: 'string' },
   'side-by-side': { type: 'boolean' },
+  quick: { type: 'boolean' },
   'fail-on-regression': { type: 'boolean' },
   profile: { type: 'boolean' },
   'profile-pairs': { type: 'string' },
@@ -218,11 +221,12 @@ async function variant(
   };
 }
 
-function selectCases(bench: Bench, wanted: string[] | undefined): string[] {
+export function selectCases(bench: Bench, wanted: string[] | undefined, quick = false): string[] {
   const all = Object.keys(bench.cases);
   for (const name of wanted ?? [])
     if (!all.includes(name)) throw new Error(`no case ${name} (cases: ${all.join(', ')})`);
-  return wanted?.length ? wanted : all;
+  if (wanted?.length) return wanted;
+  return quick ? all.slice(0, 1) : all;
 }
 
 function int(text: string | undefined, name: string): number | undefined {
@@ -289,6 +293,7 @@ async function remote(command: 'bench' | 'check', file: string, ssh: string, fla
       ...passthrough,
       ...(flags['fail-on-regression'] ? ['--fail-on-regression'] : []),
       ...(flags['side-by-side'] ? ['--side-by-side'] : []),
+      ...(flags.quick ? ['--quick'] : []),
       ...(flags.profile ? ['--profile'] : []),
     ],
   });
@@ -318,7 +323,11 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
   if (owner) await writeFile(join(dir, OWNER_FILE), owner);
   if (flags.host) return remote(command, file, flags.host, { ...flags, id });
   const loaded = await loadBench(file);
-  const cases = selectCases(loaded, flags.case);
+  const cases = selectCases(loaded, flags.case, flags.quick);
+  if (flags.quick && !flags.case?.length && Object.keys(loaded.cases).length > 1)
+    process.stderr.write(
+      `quick: 1 of ${Object.keys(loaded.cases).length} cases (${cases[0]}); run without --quick for all\n`,
+    );
   const platform = platformOf(flags, [flags.base, flags.head]);
   if (flags.compile && platform !== 'android') throw new Error('--compile is for Android (ART) builds');
   const device = await openDevice(platform, flags.device);
