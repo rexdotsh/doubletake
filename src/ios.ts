@@ -61,15 +61,21 @@ const TOUCH_LINE = 'Sending UIEvent type: 0; subtype: 0; to windows:';
 
 type Display = { id: string; name: string; w: number; h: number };
 
-/** The displays simctl lists when it "cannot choose between" them: `--display=<id>  <name> <w>x<h>`. */
-export function parseDisplays(stderr: string): Display[] {
-  if (!/cannot choose between/i.test(stderr)) return [];
-  return [...stderr.matchAll(/--display=(\S+)\s+(.*?)\s+(\d+)x(\d+)\s*$/gm)].map((m) => ({
+/**
+ * The displays simctl lists when it "cannot choose between <n> displays" (`--display=<id>  <name> <w>x<h>`), or
+ * undefined when it did not have to choose. `complete`: every one of the n parsed, with distinct ids.
+ */
+export function parseDisplays(stderr: string): { count: number; displays: Display[]; complete: boolean } | undefined {
+  const count = /cannot choose between (\d+) displays/i.exec(stderr)?.[1];
+  if (!count) return undefined;
+  const displays = [...stderr.matchAll(/--display=(\S+)\s+(.*?)\s+(\d+)x(\d+)\s*$/gm)].map((m) => ({
     id: m[1] ?? '',
     name: m[2] ?? '',
     w: Number(m[3]),
     h: Number(m[4]),
   }));
+  const complete = displays.length === Number(count) && new Set(displays.map((d) => d.id)).size === displays.length;
+  return { count: Number(count), displays, complete };
 }
 
 const ratio = (w: number, h: number) => Math.min(w, h) / Math.max(w, h);
@@ -128,24 +134,26 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
   let screen: { w: number; h: number } | undefined;
   const input = axe ? axeInput(axe, udid) : undefined;
   const executables = new Map<string, string>();
-  let shown: string[] | undefined;
   /**
-   * `--display` for simctl's screenshots and recordings, on a device with more than one (a foldable): the display
-   * whose shape is the screen's AXe reads (the app's), else a refusal naming them. One display: no flag.
+   * `--display` for simctl's screenshots and recordings, read before each capture: on a device with more than one
+   * (a foldable), the display whose shape is the screen AXe reads now (the app's, folded or not), else a refusal
+   * naming them. One display: no flag. A single simctl probe tells which kind of device it is.
    */
+  let single: boolean | undefined;
   const display = async (): Promise<string[]> => {
-    if (shown) return shown;
+    if (single) return [];
     const probe = await run('xcrun', ['simctl', 'io', udid, 'screenshot', '/dev/null'], { check: false });
-    const all = parseDisplays(probe.stderr);
-    if (!all.length) return (shown = []);
-    if (input) screen ??= await input.screen();
-    const picked = screen && pickDisplay(all, screen);
+    const listed = parseDisplays(probe.stderr);
+    single = listed === undefined;
+    if (!listed) return [];
+    const now = input ? await input.screen() : undefined;
+    const picked = listed.complete && now ? pickDisplay(listed.displays, now) : undefined;
     if (!picked)
       throw new Refusal(
         'MultipleDisplays',
-        `the simulator has ${all.length} displays (${all.map((d) => `${d.name} ${d.w}x${d.h}`).join(', ')}) and ${screen ? `none alone has the shape of the screen the app is on (${screen.w}x${screen.h} points)` : 'without AXe doubletake cannot tell which one the app is on'}`,
+        `the simulator has ${listed.count} displays (${listed.displays.map((d) => `${d.name} ${d.w}x${d.h}`).join(', ') || 'unreadable'}) and ${!listed.complete ? 'doubletake could not read them all' : now ? `none alone has the shape of the screen the app is on (${now.w}x${now.h} points)` : 'without AXe doubletake cannot tell which one the app is on'}`,
       );
-    return (shown = [`--display=${picked.id}`]);
+    return [`--display=${picked.id}`];
   };
   return {
     platform: 'ios',
@@ -260,9 +268,10 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
     },
     clockOffset: () => Promise.resolve(0),
     async record(path): Promise<Recording> {
+      const shows = await display();
       const child = stream(
         'xcrun',
-        ['simctl', 'io', udid, 'recordVideo', ...(await display()), '--codec=h264', '--force', path],
+        ['simctl', 'io', udid, 'recordVideo', ...shows, '--codec=h264', '--force', path],
         () => {},
       );
       const startedAt = await new Promise<number | undefined>((resolve) => {
@@ -274,6 +283,15 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
       if (startedAt === undefined) throw new Error('simctl recordVideo did not start within 5 s');
       return {
         startedAt,
+        async moved() {
+          if (!shows.length) return undefined;
+          const now = await display().catch((error: unknown) => [
+            String(error instanceof Error ? error.message : error),
+          ]);
+          return now.join() === shows.join()
+            ? undefined
+            : `the app moved off the recorded display (${shows.join()}) during the run (now: ${now.join()})`;
+        },
         async stop() {
           await stop(child);
           return path;

@@ -209,14 +209,26 @@ async function analyseVideo(
   const launchCase = caseKind(c) === 'launch';
   // The recorder writes a frame only on a change: the screen stays as its last frame until the recording stops.
   const stoppedAt = Date.now();
+  const moved = await recording.moved?.();
   const file = await recording.stop().catch((error: unknown) => {
     throw new RecorderStuck(
       `the recording could not be stopped: ${error instanceof Error ? error.message : String(error)}`,
     );
   });
-  const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
   const frames = await decodeFrames(file);
   const seconds = frames.length / VIDEO_FPS;
+  if (moved) {
+    refuse(
+      refused,
+      [
+        ...(launchCase ? ['launch.visual'] : []),
+        ...[...TRANSITION_METRICS, ...INTERACTION_METRICS].filter((m) => declares(c, [m])),
+      ],
+      `DisplayChanged: ${moved}, so the recording does not show what was measured`,
+    );
+    return { video: { file, first: 0, seconds } };
+  }
+  const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
   let events: Transition['events'] | undefined;
   if (declares(c, TRANSITION_METRICS)) {
     // Without a video clock the clip starts a second before the action, so all of it is the transition.

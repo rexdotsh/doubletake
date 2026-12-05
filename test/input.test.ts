@@ -111,13 +111,20 @@ test('a foldable simulator lists its displays; the one shaped like the app’s s
     --display=3  LCD-1 (primary-1) 2007x2853
     --display=1  LCD (primary) 1398x2034
 Invalid argument`;
-  const displays = parseDisplays(stderr);
-  expect(displays).toEqual([
-    { id: '3', name: 'LCD-1 (primary-1)', w: 2007, h: 2853 },
-    { id: '1', name: 'LCD (primary)', w: 1398, h: 2034 },
-  ]);
+  const listed = parseDisplays(stderr);
+  expect(listed).toEqual({
+    count: 2,
+    complete: true,
+    displays: [
+      { id: '3', name: 'LCD-1 (primary-1)', w: 2007, h: 2853 },
+      { id: '1', name: 'LCD (primary)', w: 1398, h: 2034 },
+    ],
+  });
+  const displays = listed?.displays ?? [];
   expect(pickDisplay(displays, { w: 466, h: 678 })?.id).toBe('1');
   expect(pickDisplay(displays, { w: 951, h: 669 })?.id).toBe('3');
   expect(pickDisplay(displays, { w: 402, h: 874 })).toBeUndefined();
-  expect(parseDisplays('')).toEqual([]);
+  expect(parseDisplays('')).toBeUndefined();
+  // simctl says 3 but one line did not parse: the list is incomplete, so nothing is picked from it.
+  expect(parseDisplays(stderr.replace('2 displays', '3 displays'))?.complete).toBe(false);
 });
