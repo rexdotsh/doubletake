@@ -447,6 +447,13 @@ function device(
       const records = origin ? await shell(`dumpsys activity activities | grep -E 'Hist +#|app=ProcessRecord'`) : '';
       const holder = activity === undefined ? undefined : activityProcess(records, activity);
       const pid = holder?.pid ?? Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
+      // A filmed launch without one record of its activity and no default process has nothing to time from: the case,
+      // not the experiment, is refused.
+      if (!pid && origin)
+        throw new Refusal(
+          'NoLaunchOrigin',
+          `Activity Manager has no single record of the activity ${pkg} launched (${activity ?? 'none reported'}), and ${pkg} runs no default process`,
+        );
       if (!pid) throw new Error(`${pkg} is not running after am start: ${out.trim()}`);
       // TotalTime counts from the intent; the process starts a few ms later. Marks are timed from the intent
       // (ActivityTaskManager's START line), as Android's own TTID is.
