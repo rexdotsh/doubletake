@@ -29,7 +29,7 @@ export function perfPackets(samples: readonly TimedSample[], pid: number, app: s
   const paths = interner<string>();
   const mappings = interner<number>();
   const frames = interner<string>();
-  const frameOf = new Map<number, { name: number; mapping: number }>();
+  const frameOf = new Map<number, { name: number; mapping: number; pc: number }>();
   const stacks = interner<string>();
   const stackFrames = new Map<number, number[]>();
   const threads = new Map<number, string>();
@@ -39,8 +39,9 @@ export function perfPackets(samples: readonly TimedSample[], pid: number, app: s
     const ids = s.frames.toReversed().map((f) => {
       const path = paths.id(f.file);
       const mapping = mappings.id(path);
-      const id = frames.id(`${f.name}\u0000${f.file}`);
-      frameOf.set(id, { name: names.id(f.name), mapping });
+      // The address keeps unresolved and same-named functions apart; Perfetto needs it with a mapping.
+      const id = frames.id(`${f.name}\u0000${f.file}\u0000${f.pc}`);
+      frameOf.set(id, { name: names.id(f.name), mapping, pc: f.pc });
       return id;
     });
     const stack = stacks.id(ids.join(','));
@@ -58,7 +59,7 @@ export function perfPackets(samples: readonly TimedSample[], pid: number, app: s
     ...mappings.entries().flatMap(([path, id]) => bytes(19, [...int(1, id), ...int(7, path)])),
     ...frames.entries().flatMap(([, id]) => {
       const f = frameOf.get(id);
-      return f ? bytes(6, [...int(1, id), ...int(2, f.name), ...int(3, f.mapping)]) : [];
+      return f ? bytes(6, [...int(1, id), ...int(2, f.name), ...int(3, f.mapping), ...int(4, f.pc)]) : [];
     }),
     ...stacks
       .entries()

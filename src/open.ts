@@ -185,8 +185,11 @@ function resequence(trace: Uint8Array, ids: () => number, stats: Uint8Array[]): 
   return new Uint8Array(out);
 }
 
-/** TraceStats fields that count events: summed across captures. Others keep their largest value. */
-const COUNTS = new Set([8, 9, 10, 12, 13, 14]);
+/**
+ * TraceStats fields that count one session's events: summed across captures. Others keep their largest value,
+ * chunks_discarded (8) and patches_discarded (9) among them: those are the tracing service's totals since it started.
+ */
+const COUNTS = new Set([10, 12, 13, 14]);
 
 /**
  * One TraceStats from several captures': their buffer_stats (1) one after another, each writer_stats (18) with
@@ -237,8 +240,12 @@ export function timelineTrace(
   let runs = all;
   const label = (role: string) => e.variants.find((v) => v.role === role)?.label ?? role;
   const w = new Writer();
-  const first = Math.min(...runs.map((r) => r.window?.from ?? Number.POSITIVE_INFINITY));
-  if (!traces.length && Number.isFinite(first)) w.clockSnapshot(first + (runs[0]?.offset ?? 0));
+  // Without a capture, the trace's own clock snapshot anchors it: at the first run, else at the first sample.
+  const firstRun = Math.min(...runs.map((r) => r.window?.from ?? Number.POSITIVE_INFINITY));
+  const first = Number.isFinite(firstRun)
+    ? firstRun + (runs[0]?.offset ?? 0)
+    : Math.min(...profiles.map((p) => p.samples[0]?.ms ?? Number.POSITIVE_INFINITY));
+  if (!traces.length && Number.isFinite(first)) w.clockSnapshot(first);
   // A run without a capture rides on the wall clock: only safe while every recorded offset (captures kept or
   // not) agrees it never jumped. A run goes on CLOCK_MONOTONIC only through its own appended capture.
   const clocks = runs.flatMap((r) => (r.clock === undefined ? [] : [r.clock]));
@@ -303,7 +310,8 @@ export function timelineTrace(
   const stats: Uint8Array[] = [];
   const captures = traces.map((t) => resequence(t, ids, stats));
   const merged = stats.length ? [bytes(1, [...int(10, ids()), ...bytes(35, mergeStats(stats))])] : [];
-  const perf = profiles.map((p) => perfPackets(p.samples, p.pid, p.app, ids()));
+  // Samples are on the wall clock: like runs without a capture, they stand only while it never jumped.
+  const perf = jumped ? [] : profiles.map((p) => perfPackets(p.samples, p.pid, p.app, ids()));
   return {
     trace: Buffer.concat([
       new Uint8Array(w.out),
@@ -312,15 +320,19 @@ export function timelineTrace(
       ...perf.map((p) => new Uint8Array(p)),
     ]),
     unplaced: runs.length - placed.length,
+    unplacedProfiles: jumped ? profiles.length : 0,
   };
 }
 
 /** Reads an experiment folder's runs, blocks and kept traces, and builds its trace. */
-export async function openExperiment(dir: string, e: Experiment) {
+export async function openExperiment(dir: string, e: Pick<Experiment, 'id' | 'device' | 'variants'>) {
   const read = (file: string) => readFile(join(dir, file), 'utf8').catch(() => '');
   const runs = parseRuns(await read('runs.ndjson'));
-  if (!runs.length)
-    throw new Error(`${e.id} has no run with its window (experiments from before \`open\` do not record one)`);
+  const { profiles, notes } = await readProfiles(dir, e.device.platform);
+  if (!runs.length && !profiles.length)
+    throw new Error(
+      `${e.id} has no run with its window and no timed profile (experiments from before \`open\` record neither)`,
+    );
   const blocks = lines(await read('blocks.ndjson')).map((b): Block => ({
     case: str(b.case),
     block: str(b.block),
@@ -343,16 +355,22 @@ export async function openExperiment(dir: string, e: Experiment) {
     else missing.push(f);
   }
   const kept = runs.map((r) => Object.assign(r, { captured: Boolean(r.trace && !missing.includes(r.trace)) }));
-  const { profiles, notes } = await readProfiles(dir, e.device.platform);
-  const { trace, unplaced } = timelineTrace(e, kept, blocks, traces, profiles);
+  const { trace, unplaced, unplacedProfiles } = timelineTrace(e, kept, blocks, traces, profiles);
   return {
     trace,
     runs: runs.length - unplaced,
     unplaced,
     traces: traces.length,
     missing,
-    profiles: profiles.length,
-    notes,
+    profiles: profiles.length - unplacedProfiles,
+    notes: [
+      ...notes,
+      ...(unplacedProfiles
+        ? [
+            `${unplacedProfiles} profiled run${unplacedProfiles === 1 ? '' : 's'} left out: the device's wall clock moved between captures`,
+          ]
+        : []),
+    ],
   };
 }
 
@@ -377,11 +395,13 @@ async function readProfiles(dir: string, platform: string): Promise<{ profiles: 
         await readFile(join(root, c, f.replace(/\.txt$/, '.json')), 'utf8').catch(() => 'null'),
       );
       const pid = isRecord(meta) ? num(meta.pid) : undefined;
-      if (platform !== 'android' || !isRecord(meta) || meta.clock !== 'realtime' || pid === undefined) {
+      // The launched process's samples only (`<raw>.timeline.txt`): `--app` samples the app's other processes too.
+      const timeline = await readFile(join(root, c, f.replace(/\.txt$/, '.timeline.txt')), 'utf8').catch(() => '');
+      if (platform !== 'android' || !isRecord(meta) || meta.clock !== 'realtime' || pid === undefined || !timeline) {
         untimed++;
         continue;
       }
-      const samples = simpleperfSamples(await readFile(join(root, c, f), 'utf8'));
+      const samples = simpleperfSamples(timeline);
       if (samples.length) profiles.push({ samples, pid, app: str(meta.app) });
     }
   }

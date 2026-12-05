@@ -62,7 +62,12 @@ export function parseSimpleperf(text: string): Profile {
 }
 
 /** One simpleperf sample on the timeline: its time (ms, the clock it was recorded on), thread, and stack leaf first. */
-export type TimedSample = { ms: number; tid: number; thread: string; frames: { name: string; file: string }[] };
+export type TimedSample = {
+  ms: number;
+  tid: number;
+  thread: string;
+  frames: { name: string; file: string; pc: number }[];
+};
 
 /** Every sample of a `report-sample --show-callchain` text with its `time:` and `thread_id:`, in time order. */
 export function simpleperfSamples(text: string): TimedSample[] {
@@ -71,10 +76,13 @@ export function simpleperfSamples(text: string): TimedSample[] {
     const field = (name: string) => new RegExp(`^\\s*${name}: (.*)$`, 'm').exec(block)?.[1];
     const ns = field('time');
     const tid = Number(field('thread_id'));
-    const frames = [...block.matchAll(/^\s*file: (.*)\n\s*symbol: (.*)$/gm)].map((e) => ({
-      name: e[2] ?? '?',
-      file: e[1] ?? '?',
-    }));
+    const frames = [...block.matchAll(/^\s*vaddr_in_file: ([0-9a-f]+)\n\s*file: (.*)\n\s*symbol: (.*)$/gm)].map(
+      (e) => ({
+        name: e[3] ?? '?',
+        file: e[2] ?? '?',
+        pc: Number.parseInt(e[1] ?? '0', 16),
+      }),
+    );
     if (!ns || !/^\d+$/.test(ns) || !Number.isInteger(tid) || !frames.length) continue;
     // Nanoseconds since the epoch pass 2^53: split before converting, to keep the microseconds.
     const ms = Number(ns.slice(0, -6) || '0') + Number(ns.slice(-6)) / 1e6;

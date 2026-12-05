@@ -126,12 +126,15 @@ export function simpleperf(serial: string, appId: string): Recorder {
       await shell(`simpleperf report-sample --show-callchain -i ${remote} -o ${remote}.txt`);
       await run('adb', ['-s', serial, 'pull', remote, `${raw}.data`]);
       await run('adb', ['-s', serial, 'pull', `${remote}.txt`, `${raw}.txt`]);
+      // For `doubletake open`: the launched process's samples alone (`--app` also samples the app's other
+      // processes, whose threads would otherwise be drawn under it), on the device's wall clock.
+      const pid = state.launched?.pid;
+      if (pid) {
+        await shell(`simpleperf report-sample --show-callchain --include-pid ${pid} -i ${remote} -o ${remote}.txt`);
+        await run('adb', ['-s', serial, 'pull', `${remote}.txt`, `${raw}.timeline.txt`]);
+        await writeFile(`${raw}.json`, `${JSON.stringify({ pid, app: appId, clock: 'realtime' })}\n`);
+      }
       await kill();
-      // For `doubletake open`: the process the samples are from (their times are the device's wall clock).
-      await writeFile(
-        `${raw}.json`,
-        `${JSON.stringify({ pid: state.launched?.pid, app: appId, clock: 'realtime' })}\n`,
-      );
       const text = await readFile(`${raw}.txt`, 'utf8');
       return parseSimpleperf(text);
     },

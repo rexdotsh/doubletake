@@ -1,6 +1,9 @@
 import { expect, test } from 'bun:test';
 import { perfPackets } from '../src/open-perf.ts';
-import { mergeStats, parseRuns, timelineTrace } from '../src/open.ts';
+import { mergeStats, openExperiment, parseRuns, timelineTrace } from '../src/open.ts';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { simpleperfSamples } from '../src/profile/native.ts';
 
 /** A minimal protobuf reader: each field's number with its varint value or bytes. */
@@ -196,17 +199,24 @@ const statsOf = (lost: number) => [
   ...msg(1, int(1, lost)),
   ...msg(18, int(1, 5), int(4, 0)),
   ...int(8, lost),
+  ...int(10, lost),
   ...int(7, 1),
 ];
 
 test('two captures’ trace stats merge into one, buffers numbered on, writers pointing at their own buffer', () => {
-  const merged = new Uint8Array(mergeStats([new Uint8Array(statsOf(3)), new Uint8Array(statsOf(0))]));
+  const merged = new Uint8Array(mergeStats([new Uint8Array(statsOf(3)), new Uint8Array(statsOf(2))]));
   const all = [...fields(merged)];
   expect(all.filter((f) => f.n === 1)).toHaveLength(2);
   expect(all.filter((f) => f.n === 18).map((f) => get(f.b ?? new Uint8Array(), 4)?.v)).toEqual([0, 1]);
   expect(all.find((f) => f.n === 7)?.v).toBe(2);
+  // chunks_discarded (8) is the tracing service's total since it started: the largest, not a sum. invalid_packets
+  // (10) counts the session's own: summed.
   expect(all.find((f) => f.n === 8)?.v).toBe(3);
+  expect(all.find((f) => f.n === 10)?.v).toBe(5);
 });
+
+/** The wall clock in ms, around these samples. */
+const WALL = 1_796_471_471_000;
 
 const SAMPLES = `meta_info:
   app_type: profileable
@@ -286,4 +296,69 @@ test('samples become a process tree, interned stacks root first, and PerfSamples
     [1, 4690, 4690],
     [1, 4690, 4706],
   ]);
+});
+
+/** A one-frame simpleperf sample of `syscall` at address `pc`. */
+const syscallAt = (pc: string) =>
+  `sample:\n  time: 1796471471121000000\n  thread_id: 1\n  thread_name: main\n  vaddr_in_file: ${pc}\n  file: /lib/libc.so\n  symbol: syscall\n  callchain:\n`;
+
+test('frames keep their address: same-named functions at two addresses stay two frames, each with rel_pc', () => {
+  const samples = simpleperfSamples(syscallAt('95c1e') + syscallAt('95c20'));
+  const packets = packetsOf(new Uint8Array(perfPackets(samples, 1, 'dev.app', 0x20000)));
+  const interned = get(packets[0] ?? new Uint8Array(), 12)?.b ?? new Uint8Array();
+  const pcs = [...fields(interned)].filter((f) => f.n === 6).map((f) => get(f.b ?? new Uint8Array(), 4)?.v);
+  expect(pcs).toEqual([0x95c1e, 0x95c20]);
+});
+
+test('wall-clock samples are left out, like runs without a capture, once the captures show the clock jumped', () => {
+  const jumped = parseRuns(
+    [
+      JSON.stringify({
+        case: 'a',
+        block: 'p1',
+        role: 'head',
+        values: {},
+        window: { from: WALL, to: WALL + 1 },
+        clock: -500_000,
+      }),
+      JSON.stringify({
+        case: 'a',
+        block: 'p2',
+        role: 'head',
+        values: {},
+        window: { from: WALL + 2, to: WALL + 3 },
+        clock: -400_000,
+      }),
+    ].join('\n'),
+  );
+  const profiles = [{ samples: simpleperfSamples(SAMPLES), pid: 4690, app: 'dev.app' }];
+  const out = timelineTrace({ id: 'exp_1', device, variants }, jumped, [], [new Uint8Array()], profiles);
+  expect(out.unplacedProfiles).toBe(1);
+  expect(packetsOf(out.trace).some((p) => get(p, 66))).toBe(false);
+});
+
+test('an experiment of profiled runs only opens, anchored at its first sample, the launched process alone', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'doubletake-open-'));
+  try {
+    const folder = join(dir, 'profiles', 'scroll');
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'p0-head-native.txt'), SAMPLES);
+    // The timeline file holds the launched process's samples only (report-sample --include-pid): here one.
+    await writeFile(join(folder, 'p0-head-native.timeline.txt'), SAMPLES.split('sample:').slice(0, 2).join('sample:'));
+    await writeFile(
+      join(folder, 'p0-head-native.json'),
+      JSON.stringify({ pid: 4690, app: 'dev.app', clock: 'realtime' }),
+    );
+    // A profile from before the timeline existed: no timeline file, so not drawn.
+    await writeFile(join(folder, 'p1-base-native.txt'), SAMPLES);
+    const got = await openExperiment(dir, { id: 'exp_1', device, variants });
+    expect(got.runs).toBe(0);
+    expect(got.profiles).toBe(1);
+    expect(got.notes.join()).toContain('1 native profile without sample times');
+    const packets = packetsOf(got.trace);
+    expect(packets.some((p) => get(p, 6))).toBe(true);
+    expect(packets.filter((p) => get(p, 66))).toHaveLength(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
