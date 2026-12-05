@@ -14,6 +14,7 @@ function fake(onThreads: () => void) {
     name: 'fake',
     os: 'fake',
     isHostProcess: () => false,
+    look: () => Promise.reject(new Error('unused')),
     prepare: async () => undefined,
     appId: async () => 'app',
     install: async () => undefined,

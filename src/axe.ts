@@ -148,6 +148,9 @@ export function axe(bin: string, udid: string) {
   }
 
   return {
+    /** The accessibility tree; `system`: a system prompt (SpringBoard) is in front. */
+    tree: read,
+
     /** The screen in points, from the tree's first element. */
     async screen(): Promise<{ w: number; h: number }> {
       const [first] = (await read()).elements;

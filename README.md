@@ -259,6 +259,9 @@ doubletake report [exp|latest] [--format text|md|json] [--comment <pr> [--repo o
 doubletake timeline [exp|latest] [--case name] [--format text|json] [--out dir]  # launch timelines and SVGs
 doubletake open [exp|latest] [--out file]           # one Perfetto trace of the experiment, for ui.perfetto.dev
 doubletake status
+doubletake look --platform ios|android [--device id] # a screenshot and the accessibility tree: what to tap
+doubletake query [exp|latest] [--case name] [--metric name]  # every run's values and refusals, as JSON
+doubletake progress <exp>                           # a --detach bench or check: running, done or failed
 doubletake mcp                                      # the same commands as MCP tools (stdio)
 ```
 
@@ -273,6 +276,9 @@ Exit codes: 0 done, 1 error, 4 a primary or a whole case was refused (a busy hos
 - `--video <case>` films one more run per side after the pairs (never a timed one) and puts them side by side with a shared timer.
 - `--profile` records profiles in extra pairs after the timed ones: see [Profiles](#profiles).
 - `open` writes `timeline.pftrace` in the experiment: a track per block (case, pair, side) with the block, each run (every value it measured as an argument), its marks and the phases between them, each tap from touch-down to its first change and to settle, and `cpu.*` over each run as a share of one core. Android tap cases keep each run's Perfetto input and frame trace (`traces/`); `open` appends them, so the app's real frames and input events sit under doubletake's tracks on one clock (the device's wall clock, through the traces' clock snapshots). Runs from before `open` existed carry no times and are left out.
+- `--detach` (bench, check) starts the run in the background and prints its experiment id; `progress <id>` says whether it is running, done or failed, with its last log lines and, once done, the record. The job's files live in `~/.doubletake/jobs/`.
+- `look` writes a PNG and prints the accessibility tree (AXe `describe-ui` on iOS, in points; `uiautomator dump` on Android, in pixels), so an agent can see a screen and pick a tap target before writing a flow.
+- `mcp` serves the same commands as tools. Tools that print JSON also return it as `structuredContent` (a list under `rows`), `look` returns its screenshot as an image, and `bench` runs detached: it returns `{ id, state: "running" }` at once, and `progress` follows it, so no client times out on a bench that takes minutes.
 - `report --format md` is the PR card; `--comment <pr>` posts it with `gh pr comment`, attaching the video.
 
 Experiments live in `~/.doubletake/experiments/<id>/`: `result.json` (strobe-shaped: `id`, `kind`, `variants`, `series[].primary` with `verdict_kind`, `lo`, `hi`, `needed_pairs`), `runs.ndjson` (every run, warm-ups included), `blocks.ndjson` (other processes' CPU during each measured block, failed ones included: mean and busiest 5 s, each with the three programs that used the most in it, in cores, and when the block started and ended), videos and Android input traces.

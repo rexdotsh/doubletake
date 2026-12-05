@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { CompileMode } from './device.ts';
@@ -80,6 +80,39 @@ export function newId(prefix: 'exp' | 'rec'): string {
 export function experimentDir(id: string): string {
   return join(home(), 'experiments', id);
 }
+
+/**
+ * Takes an experiment id for this run, atomically (a mkdir), for every entry point: two runs can never write
+ * one experiment. `token`: the claim a detached parent reserved for its worker (reserveExperiment), consumed
+ * once.
+ */
+export async function claimExperiment(id: string, token?: string): Promise<string> {
+  const dir = experimentDir(id);
+  await mkdir(dirname(dir), { recursive: true });
+  try {
+    await mkdir(dir);
+    return dir;
+  } catch (error) {
+    if (!isRecord(error) || error.code !== 'EEXIST') throw error;
+  }
+  const marker = join(dir, CLAIM);
+  if (token && (await readFile(marker, 'utf8').catch(() => '')) === token) {
+    // Only the token's holder gets here, once: a second consume finds the marker gone.
+    await unlink(marker);
+    return dir;
+  }
+  throw new Error(`experiment ${id} exists already: pick another --id`);
+}
+
+/** Reserves an experiment id for a worker to claim with the returned token (a detached bench or check). */
+export async function reserveExperiment(id: string): Promise<string> {
+  const dir = await claimExperiment(id);
+  const token = randomBytes(16).toString('hex');
+  await writeFile(join(dir, CLAIM), token, { flag: 'wx' });
+  return token;
+}
+
+const CLAIM = '.claim';
 
 export async function saveExperiment(dir: string, experiment: Experiment): Promise<void> {
   await mkdir(dir, { recursive: true });

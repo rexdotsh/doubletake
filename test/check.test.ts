@@ -30,6 +30,7 @@ test('a filmed run that fails stops its recorder before the error goes on', asyn
     name: 'fake',
     os: 'fake',
     isHostProcess: () => false,
+    look: () => Promise.reject(new Error('unused')),
     prepare: async () => undefined,
     appId: async () => 'app',
     install: async () => undefined,

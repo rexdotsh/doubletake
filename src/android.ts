@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Element } from './axe.ts';
 import { type Device, type Point, type Recording, Refusal, isPoint, logTap } from './device.ts';
 import { parseSdkLine } from './events.ts';
 import { maestroCommands, maestroInline } from './maestro.ts';
@@ -32,6 +33,39 @@ async function aapt2(): Promise<string | undefined> {
 export function parseAmStart(out: string): { totalTime?: number; launchState?: string } {
   const total = /TotalTime:\s*(\d+)/.exec(out)?.[1];
   return { totalTime: total ? Number(total) : undefined, launchState: /LaunchState:\s*(\w+)/.exec(out)?.[1] };
+}
+
+const attr = (node: string, name: string) =>
+  (new RegExp(`\\s${name}="([^"]*)"`).exec(node)?.[1] ?? '')
+    .replaceAll('&quot;', '"')
+    .replaceAll('&apos;', "'")
+    .replaceAll('&lt;', '<')
+    .replaceAll('&gt;', '>')
+    .replaceAll('&amp;', '&');
+
+/** `uiautomator dump`'s nodes as elements: class, text (else content-desc), resource-id, bounds in pixels. */
+export function parseUiDump(xml: string): Element[] {
+  const elements: Element[] = [];
+  const parents: number[] = [];
+  for (const m of xml.matchAll(/<node\b([^>]*?)(\/?)>|<\/node>/g)) {
+    if (m[0] === '</node>') {
+      parents.pop();
+      continue;
+    }
+    const node = m[1] ?? '';
+    const [x1, y1, x2, y2] = (/\[(\d+),(\d+)\]\[(\d+),(\d+)\]/.exec(attr(node, 'bounds'))?.slice(1) ?? []).map(Number);
+    const parent = parents.at(-1);
+    elements.push({
+      type: attr(node, 'class').split('.').at(-1) ?? '',
+      label: attr(node, 'text') || attr(node, 'content-desc'),
+      id: attr(node, 'resource-id'),
+      frame: { x: x1 ?? 0, y: y1 ?? 0, w: (x2 ?? 0) - (x1 ?? 0), h: (y2 ?? 0) - (y1 ?? 0) },
+      prompt: false,
+      parent,
+    });
+    if (m[2] !== '/') parents.push(elements.length - 1);
+  }
+  return elements;
 }
 
 /** Frames in histogram buckets at or above this count as long. */
@@ -296,6 +330,16 @@ function device(
     frames: {
       reset: async (pkg) => void (await shell(`dumpsys gfxinfo ${pkg} reset`)),
       read: async (pkg) => parseGfxinfo(await shell(`dumpsys gfxinfo ${pkg}`)),
+    },
+    async look(png) {
+      const remote = `/data/local/tmp/doubletake-look-${Date.now()}`;
+      try {
+        await shell(`screencap -p ${remote}.png && uiautomator dump ${remote}.xml >/dev/null`);
+        await adb('pull', `${remote}.png`, png);
+        return { elements: parseUiDump(await shell(`cat ${remote}.xml`)) };
+      } finally {
+        await shell(`rm -f ${remote}.png ${remote}.xml`);
+      }
     },
     async traceInput(pid) {
       // API 34 can register the input data source without the config this trace sends (android_input_event_config

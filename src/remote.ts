@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
@@ -95,9 +95,25 @@ export type RemoteRun = {
   id: string;
 };
 
+/** Where the experiment's owner (the run that claimed it) writes its token, so only its client fetches it. */
+export const OWNER_ENV = 'DOUBLETAKE_OWNER';
+export const OWNER_FILE = '.owner';
+
+/**
+ * One client invocation's remote paths: a work dir of its own (never keyed by the experiment id, which another
+ * client may share), and the fetch, which sends the experiment only when its owner token is this client's.
+ */
+export function remotePlan(id: string, token: string) {
+  return {
+    work: `${REMOTE}/runs/${id}-${token}`,
+    fetch: `cd ${REMOTE}/experiments && [ "$(cat ${q(`${id}/${OWNER_FILE}`)} 2>/dev/null)" = ${q(token)} ] && COPYFILE_DISABLE=1 tar -czf - ${q(id)}`,
+  };
+}
+
 /** Runs a doubletake command on the host and copies its experiment back; false when no record came back. */
 export async function runRemote(host: Host, r: RemoteRun): Promise<boolean> {
-  const work = `${REMOTE}/runs/${r.id}`;
+  const token = randomBytes(8).toString('hex');
+  const { work, fetch } = remotePlan(r.id, token);
   const cli = await bundle();
   try {
     await send(host, cli.file, work, 'doubletake.mjs');
@@ -108,11 +124,11 @@ export async function runRemote(host: Host, r: RemoteRun): Promise<boolean> {
   await send(host, benchDir, work, 'bench');
   const bench = `${work}/bench/${relative(benchDir, resolve(r.bench))}`;
   // The host prints its progress on stderr; its summary is printed here, from the copied record.
-  const command = `${['node', '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', `${work}/doubletake.mjs`, ...r.args(bench)].map(q).join(' ')} >/dev/null`;
+  const command = `${[`${OWNER_ENV}=${token}`, 'node', '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', `${work}/doubletake.mjs`, ...r.args(bench)].map((a, i) => (i ? q(a) : a)).join(' ')} >/dev/null`;
   const code = await sh(host, command, { inherit: true });
   let fetched = true;
   try {
-    await fetchExperiment(host, r.id);
+    await fetchExperiment(host, r.id, fetch);
   } catch (error) {
     if (code === 0) throw error;
     fetched = false;
@@ -123,14 +139,13 @@ export async function runRemote(host: Host, r: RemoteRun): Promise<boolean> {
   return fetched;
 }
 
-async function fetchExperiment(host: Host, id: string): Promise<void> {
+async function fetchExperiment(host: Host, id: string, fetch: string): Promise<void> {
   const local = join(home(), 'experiments');
   await mkdir(local, { recursive: true });
   const untar = spawn('tar', ['-xzf', '-', '-C', local], { stdio: ['pipe', 'ignore', 'inherit'] });
   untar.stdin.on('error', () => undefined);
   const untarred = new Promise<number>((done) => untar.on('close', (status) => done(status ?? 1)));
-  const sent = await sh(host, `cd ${REMOTE}/experiments && COPYFILE_DISABLE=1 tar -czf - ${q(id)}`, {
-    stdout: untar.stdin,
-  });
-  if (sent !== 0 || (await untarred) !== 0) throw new Error(`could not copy ${id} back from the host`);
+  const sent = await sh(host, fetch, { stdout: untar.stdin });
+  if (sent !== 0 || (await untarred) !== 0)
+    throw new Error(`could not copy ${id} back from the host (or another client's run owns that id there)`);
 }

@@ -1,11 +1,11 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { cpus, totalmem } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import pkg from '../package.json' with { type: 'json' };
 import { type Bench, allSteps, loadBench, ms } from './bench.ts';
 import type { Device } from './device.ts';
-import { COMPILE_MODES, type CompileMode, Refusal } from './device.ts';
+import { COMPILE_MODES, type CompileMode, Refusal, checkAppId } from './device.ts';
 import { androidDevice } from './android.ts';
 import { appRoot, bundleReport, groupAppCode, readBundle } from './bundle.ts';
 import { runBench, runCheck } from './experiment.ts';
@@ -13,12 +13,14 @@ import { symbolFiles } from './profile/session.ts';
 import { serve } from './mcp.ts';
 import { iosDevice, listSimulators } from './ios.ts';
 import type { Platform } from './metrics.ts';
-import { type Host, runRemote, sendArtifact } from './remote.ts';
+import { type Host, OWNER_ENV, OWNER_FILE, runRemote, sendArtifact } from './remote.ts';
 import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
-import { type Experiment, type Variant, experimentDir, loadExperiment, newId } from './store.ts';
+import { type Experiment, type Variant, claimExperiment, home, loadExperiment, newId } from './store.ts';
 import { ffmpegPath } from './visual.ts';
+import { CLAIM_ENV, detach, jobId, progress } from './jobs.ts';
 import { openExperiment } from './open.ts';
+import { query } from './query.ts';
 import { readLaunches, timelineSvg, timelineText, timelines } from './timeline-report.ts';
 
 const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps on simulators and emulators
@@ -26,6 +28,11 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   doubletake bench <file> --base <app> --head <app>   paired runs of two builds, a verdict per case
   doubletake check <file> --head <app>                each case once: does it work, what does it read?
   doubletake report [exp|latest] [--format text|md|json] [--comment <pr> [--repo owner/name]]
+  doubletake look [--platform ios|android] [--device id] [--out file.png]
+                                                      what is on screen: a screenshot and the accessibility tree
+  doubletake query [exp|latest] [--case name] [--metric name]
+                                                      every run's values and refusals, as JSON
+  doubletake progress <exp>                           a --detach job: running, done or failed, its log, its result
   doubletake open [exp|latest] [--out file]           one Perfetto trace of the experiment (ui.perfetto.dev)
   doubletake timeline [exp|latest] [--case name] [--format text|json] [--out dir]
                                                       launch timelines: marks per launch, median waterfalls, SVGs
@@ -59,7 +66,8 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
                           verify (no AOT code), speed (all AOT), or none (left as installed)
   --queue <duration>      how long the whole bench may wait for a quiet host (default 30m), then exit 4
   --fail-on-regression    exit 6 when a primary is worse (CI)
-  --json                  print the experiment record
+  --json                  print the experiment record (look, query, progress: JSON too)
+  --detach                bench and check: start in the background, print the experiment id (see progress)
 
   exit codes: 0 done · 1 error · 4 a primary or a case was refused · 5 not every primary decided · 6 regression
 `;
@@ -90,6 +98,8 @@ type Flags = {
   'base-mapping'?: string;
   'head-mapping'?: string;
   json?: boolean;
+  detach?: boolean;
+  metric?: string;
   format?: string;
   comment?: string;
   repo?: string;
@@ -124,6 +134,8 @@ const OPTIONS = {
   'base-mapping': { type: 'string' },
   'head-mapping': { type: 'string' },
   json: { type: 'boolean' },
+  detach: { type: 'boolean' },
+  metric: { type: 'string' },
   format: { type: 'string' },
   comment: { type: 'string' },
   repo: { type: 'string' },
@@ -175,13 +187,18 @@ async function variant(
   label: string | undefined,
 ): Promise<Variant> {
   if (spec.startsWith('installed:'))
-    return { role, spec, appId: spec.slice('installed:'.length), label: label ?? spec.slice('installed:'.length) };
+    return {
+      role,
+      spec,
+      appId: checkAppId(spec.slice('installed:'.length)),
+      label: label ?? spec.slice('installed:'.length),
+    };
   const artifact = resolve(spec);
   return {
     role,
     spec,
     artifact,
-    appId: await device.appId(artifact),
+    appId: checkAppId(await device.appId(artifact)),
     label: label ?? basename(artifact).replace(/\.(app|apk)\/?$/, ''),
   };
 }
@@ -270,7 +287,19 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     throw new Error(`usage: doubletake ${command} <file> ${command === 'bench' ? '--base <app> ' : ''}--head <app>`);
   if (!flags.head || (command === 'bench' && !flags.base))
     throw new Error(`${command} needs ${command === 'bench' ? '--base and ' : ''}--head`);
-  if (flags.host) return remote(command, file, flags.host, flags);
+  if (flags.id !== undefined) jobId(flags.id);
+  if (flags.detach) {
+    const id = flags.id ?? newId('exp');
+    const args = process.argv.slice(2).filter((a) => a !== '--detach');
+    await detach([...args, '--id', id, ...(flags.json ? [] : ['--json'])], id);
+    return out(flags.json ? JSON.stringify({ id, state: 'running' }) : `${id}: running · doubletake progress ${id}`);
+  }
+  const id = flags.id ?? newId('exp');
+  const dir = await claimExperiment(id, process.env[CLAIM_ENV]);
+  // On a host, the client that sent this run proves it owns the experiment with its token before fetching it.
+  const owner = process.env[OWNER_ENV];
+  if (owner) await writeFile(join(dir, OWNER_FILE), owner);
+  if (flags.host) return remote(command, file, flags.host, { ...flags, id });
   const loaded = await loadBench(file);
   const cases = selectCases(loaded, flags.case);
   const platform = platformOf(flags, [flags.base, flags.head]);
@@ -284,8 +313,6 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     base: await symbolFiles(base.artifact, flags['base-map'], flags['base-mapping']),
     head: await symbolFiles(head.artifact, flags['head-map'], flags['head-mapping']),
   };
-  const id = flags.id ?? newId('exp');
-  const dir = experimentDir(id);
   if (flags['side-by-side'] && command === 'bench' && base.appId === head.appId && base.artifact && head.artifact) {
     // Both sides get the same treatment: a copy under a new id, its own container, the same signing.
     if (!device.clone) throw new Error('--side-by-side needs a clone of the build under another id: iOS only');
@@ -409,6 +436,43 @@ async function timeline(ref: string | undefined, flags: Flags): Promise<void> {
   out(`${all.map((t) => timelineText(t, experiment.device.platform)).join('\n\n')}\n\nSVG: ${files.join(', ')}`);
 }
 
+async function look(flags: Flags): Promise<void> {
+  const platform = platformOf(flags, []);
+  const device = await openDevice(platform, flags.device);
+  const png = resolve(flags.out ?? join(home(), 'look', `${new Date().toISOString().replaceAll(':', '-')}.png`));
+  await mkdir(dirname(png), { recursive: true });
+  const { elements, system } = await device.look(png);
+  const unit = platform === 'ios' ? 'points' : 'pixels';
+  if (flags.json) return out(JSON.stringify({ screenshot: png, unit, system: system ?? false, elements }, null, 2));
+  const named = elements.filter((e) => e.label || e.id);
+  const where = (e: (typeof elements)[number]) =>
+    [e.frame.x, e.frame.y, e.frame.w, e.frame.h].map(Math.round).join(',');
+  out(
+    [
+      png,
+      ...(system ? ['a system prompt is in front'] : []),
+      ...named.map((e) => `${e.type} ${JSON.stringify(e.label)}${e.id ? ` #${e.id}` : ''} at ${where(e)} (${unit})`),
+    ].join('\n'),
+  );
+}
+
+async function queryRuns(ref: string | undefined, flags: Flags): Promise<void> {
+  const { dir } = await loadExperiment(ref ?? 'latest');
+  out(JSON.stringify(await query(dir, { cases: flags.case, metric: flags.metric }), null, flags.json ? 2 : undefined));
+}
+
+async function jobProgress(id: string | undefined, flags: Flags): Promise<void> {
+  if (!id) throw new Error('usage: doubletake progress <experiment id>');
+  const p = await progress(id);
+  if (flags.json) return out(JSON.stringify(p, null, 2));
+  const exit = p.exit === undefined ? '' : ` (exit ${p.exit})`;
+  out(
+    [`${p.id}: ${p.state}${exit}`, ...p.log, ...(p.state === 'done' ? ['', `doubletake report ${p.id}`] : [])].join(
+      '\n',
+    ),
+  );
+}
+
 async function openTrace(ref: string | undefined, flags: Flags): Promise<void> {
   const { dir, experiment } = await loadExperiment(ref ?? 'latest');
   const { trace, runs, unplaced, traces, missing } = await openExperiment(dir, experiment);
@@ -473,8 +537,11 @@ async function main(): Promise<void> {
   if (command === 'report') return report(arg, flags);
   if (command === 'timeline') return timeline(arg, flags);
   if (command === 'open') return openTrace(arg, flags);
+  if (command === 'look') return look(flags);
+  if (command === 'query') return queryRuns(arg, flags);
+  if (command === 'progress') return jobProgress(arg, flags);
   if (command === 'status') return status();
-  if (command === 'mcp') return serve();
+  if (command === 'mcp') return serve({ host: flags.host, init: flags['host-init'] });
   if (command === 'bundle') return bundle([arg, ...rest]);
   throw new Error(`unknown command ${command}\n\n${USAGE}`);
 }
