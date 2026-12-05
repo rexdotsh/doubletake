@@ -145,12 +145,17 @@ test('spans that overlap refuse instead of guessing whose touch is whose', () =>
   );
 });
 
-test('trace touch-downs pair with the taps sent, in order, or refuse', () => {
-  expect(tapDowns([10, 30], taps([0, 1], [2, 3]), 99)).toEqual([
+test('trace touch-downs inside the timed window pair with the taps sent, in order, or refuse', () => {
+  expect(tapDowns([10, 30], taps([0, 1], [2, 3]), 0, 99)).toEqual([
     { at: 10, until: 30 },
     { at: 30, until: 99 },
   ]);
-  expect(refusal(() => tapDowns([10], taps([0, 1], [2, 3]), 99))).toBe('InputMismatch');
+  expect(refusal(() => tapDowns([10], taps([0, 1], [2, 3]), 0, 99))).toBe('InputMismatch');
+  // A touch before or after the window (the trace starts earlier and stops later) is not one of the run's taps.
+  expect(tapDowns([5, 10, 30, 120], taps([0, 1], [2, 3]), 8, 99)).toEqual([
+    { at: 10, until: 30 },
+    { at: 30, until: 99 },
+  ]);
 });
 
 test('a slow fade counts as a change once it has moved far enough, not on every frame', () => {

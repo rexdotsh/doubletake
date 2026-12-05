@@ -84,6 +84,24 @@ test('captures appended together get their own packet sequences, the rest of eac
   expect(appended.map((p) => get(p, 8)?.v)).toEqual([7, 7]);
 });
 
+test("trace stats name the capture's renumbered sequences, so packet loss stays readable", () => {
+  // A packet on sequence 3, then trace_stats (35) whose writer_stats (18) names sequence_id (1) 3.
+  const packet = [0x50, 3];
+  const stats = [0x9a, 2, 5, 0x92, 1, 2, 8, 3];
+  const trace = new Uint8Array([10, packet.length, ...packet, 10, stats.length, ...stats]);
+  const out = timelineTrace({ id: 'exp_1', device, variants }, [], [], [trace]).trace;
+  const [p1, p2] = packetsOf(out).slice(-2);
+  const writer = get(get(p2 ?? new Uint8Array(), 35)?.b ?? new Uint8Array(), 18)?.b ?? new Uint8Array();
+  expect(get(p1 ?? new Uint8Array(), 10)?.v).toBe(0x10000);
+  expect(get(writer, 1)?.v).toBe(0x10000);
+});
+
+test('without an appended capture, runs that had one go on the wall clock, which the trace maps', () => {
+  const { trace } = timelineTrace({ id: 'exp_1', device, variants }, runs.slice(0, 1), [], []);
+  expect(eventsOf(trace).every((e) => e.clock === 1)).toBe(true);
+  expect(packetsOf(trace).some((p) => get(p, 6))).toBe(true);
+});
+
 test('a wall-clock jump between captures leaves runs without a capture out, never misplaced', () => {
   const jumped = parseRuns(
     [

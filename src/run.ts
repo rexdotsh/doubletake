@@ -370,14 +370,21 @@ async function launchRun(
   values['cpu.time'] = await device.cpuMs(launched.pid);
   const end = Date.now() + ctx.offset;
   const threads = declared(c, THREAD_METRICS);
+  // A launch's thread counters run from the process's start to this read.
   if (threads.length)
     addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(launched.pid)));
+  const threadsTo = Date.now();
   await sleep(DRAIN_MS);
   await addMemory(values, ctx, launched.pid);
   addSdk(values, refused, ctx, { from: start, to: end, launched: start, pid: launched.pid });
   refuse(refused, UI_FRAME_METRICS, 'NotForCase: UI frame counts are for run cases');
   if (declares(c, ['memory.growth'])) refused['memory.growth'] = 'NotForCase: memory growth is for run and idle cases';
-  return { recording, action: launched.t0, window: { from: launched.t0, to: end - ctx.offset } };
+  return {
+    recording,
+    action: launched.t0,
+    window: { from: launched.t0, to: end - ctx.offset },
+    threads: threads.length ? { from: launched.t0, to: threadsTo } : undefined,
+  };
 }
 
 /** A run or idle case: untimed setup, then the timed steps (or the idle wait) between two CPU readings. */
@@ -439,7 +446,11 @@ async function windowRun(
   let downs: Tap[] = [];
   const timed = traced
     ? tapMetrics(
-        () => responses((downs = tapDowns(traced.downs, inputs, end + ctx.offset + traced.realtime)), traced.frames),
+        () => {
+          const onTrace = (t: number) => t + ctx.offset + traced.realtime;
+          downs = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end));
+          return responses(downs, traced.frames);
+        },
         values,
         refused,
       )?.map((r, k) => Object.assign(r, { at: get(downs, k).at - traced.realtime - ctx.offset }))
