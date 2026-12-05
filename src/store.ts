@@ -31,8 +31,6 @@ export type Series = {
   /** Each side's typical window from the app's probe (the run with the median renders). */
   probe?: { base?: ProbeDetail; head?: ProbeDetail };
   pairs: number;
-  /** Pauses between pairs for other work on the host (`DOUBLETAKE_BETWEEN_PAIRS`): before which pair, how long. */
-  pauses?: { before: number; s: number }[];
   stopped: string;
   minutes: number;
 };
@@ -65,6 +63,8 @@ export type Experiment = {
   refused_cases?: { case: string; validator: string; message: string }[];
   checks: Check[];
   warnings: string[];
+  /** Pauses for other work on the host (`DOUBLETAKE_BETWEEN_PAIRS`) of 10 s or more: the case, the pair after, how long. */
+  pauses?: { case: string; before_pair: number; s: number }[];
   video?: string;
   /** `--profile`: per case and kind, profiles recorded in untimed blocks after the pairs (raw files in profiles/). */
   profiles?: ProfileResult[];

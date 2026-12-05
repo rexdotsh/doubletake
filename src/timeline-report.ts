@@ -32,7 +32,7 @@ export function parseLaunches(text: string): Map<string, Map<'base' | 'head', La
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
     const run: unknown = JSON.parse(line);
-    if (!isRecord(run) || run.kind !== 'launch' || run.warmup === true || run.block === 'warm') continue;
+    if (!isRecord(run) || run.kind !== 'launch' || run.warmup === true || /^warm\d*$/.test(String(run.block))) continue;
     if (typeof run.case !== 'string' || (run.role !== 'base' && run.role !== 'head')) continue;
     const marks: Launch = {};
     for (const [metric, v] of Object.entries(isRecord(run.values) ? run.values : {}))
