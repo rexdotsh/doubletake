@@ -1,11 +1,11 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, stat, writeFile } from 'node:fs/promises';
 import { cpus, totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import pkg from '../package.json' with { type: 'json' };
 import { type Bench, allSteps, loadBench, ms } from './bench.ts';
 import type { Device } from './device.ts';
-import { COMPILE_MODES, type CompileMode, Refusal } from './device.ts';
+import { COMPILE_MODES, type CompileMode, Refusal, checkAppId } from './device.ts';
 import { androidDevice } from './android.ts';
 import { appRoot, bundleReport, groupAppCode, readBundle } from './bundle.ts';
 import { runBench, runCheck } from './experiment.ts';
@@ -18,7 +18,7 @@ import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
 import { type Experiment, type Variant, experimentDir, home, loadExperiment, newId } from './store.ts';
 import { ffmpegPath } from './visual.ts';
-import { detach, progress } from './jobs.ts';
+import { detach, jobId, progress } from './jobs.ts';
 import { openExperiment } from './open.ts';
 import { query } from './query.ts';
 import { readLaunches, timelineSvg, timelineText, timelines } from './timeline-report.ts';
@@ -187,16 +187,27 @@ async function variant(
   label: string | undefined,
 ): Promise<Variant> {
   if (spec.startsWith('installed:'))
-    return { role, spec, appId: spec.slice('installed:'.length), label: label ?? spec.slice('installed:'.length) };
+    return {
+      role,
+      spec,
+      appId: checkAppId(spec.slice('installed:'.length)),
+      label: label ?? spec.slice('installed:'.length),
+    };
   const artifact = resolve(spec);
   return {
     role,
     spec,
     artifact,
-    appId: await device.appId(artifact),
+    appId: checkAppId(await device.appId(artifact)),
     label: label ?? basename(artifact).replace(/\.(app|apk)\/?$/, ''),
   };
 }
+
+const exists = (path: string) =>
+  stat(path).then(
+    () => true,
+    () => false,
+  );
 
 function selectCases(bench: Bench, wanted: string[] | undefined): string[] {
   const all = Object.keys(bench.cases);
@@ -282,6 +293,7 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     throw new Error(`usage: doubletake ${command} <file> ${command === 'bench' ? '--base <app> ' : ''}--head <app>`);
   if (!flags.head || (command === 'bench' && !flags.base))
     throw new Error(`${command} needs ${command === 'bench' ? '--base and ' : ''}--head`);
+  if (flags.id !== undefined) jobId(flags.id);
   if (flags.detach) {
     const id = flags.id ?? newId('exp');
     const args = process.argv.slice(2).filter((a) => a !== '--detach');
@@ -304,6 +316,9 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
   };
   const id = flags.id ?? newId('exp');
   const dir = experimentDir(id);
+  // A detached job reserved its id; anyone else reusing one would write into another experiment.
+  if (flags.id !== undefined && (await exists(dir)))
+    throw new Error(`experiment ${flags.id} exists already: pick another --id`);
   if (flags['side-by-side'] && command === 'bench' && base.appId === head.appId && base.artifact && head.artifact) {
     // Both sides get the same treatment: a copy under a new id, its own container, the same signing.
     if (!device.clone) throw new Error('--side-by-side needs a clone of the build under another id: iOS only');
@@ -532,7 +547,7 @@ async function main(): Promise<void> {
   if (command === 'query') return queryRuns(arg, flags);
   if (command === 'progress') return jobProgress(arg, flags);
   if (command === 'status') return status();
-  if (command === 'mcp') return serve();
+  if (command === 'mcp') return serve({ host: flags.host, init: flags['host-init'] });
   if (command === 'bundle') return bundle([arg, ...rest]);
   throw new Error(`unknown command ${command}\n\n${USAGE}`);
 }

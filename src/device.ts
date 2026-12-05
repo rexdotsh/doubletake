@@ -108,6 +108,12 @@ export interface Device {
   look(png: string): Promise<{ elements: Element[]; system?: boolean }>;
 }
 
+/** A bundle id or package name, checked once at the edge: it is passed to adb's and simctl's shells. */
+export function checkAppId(id: string): string {
+  if (!/^[A-Za-z][\w.-]*$/.test(id)) throw new Error(`not an app id: ${JSON.stringify(id)}`);
+  return id;
+}
+
 /** A measurement doubletake will not give, with the validator that refused it (exit 4). */
 export class Refusal extends Error {
   readonly validator: string;

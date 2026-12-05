@@ -1,9 +1,11 @@
 import { expect, test } from 'bun:test';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseUiDump } from '../src/android.ts';
-import { progress } from '../src/jobs.ts';
+import { checkAppId } from '../src/device.ts';
+import { detach, jobId, progress } from '../src/jobs.ts';
 import { toolResult } from '../src/mcp.ts';
 import { queryRuns } from '../src/query.ts';
 
@@ -58,37 +60,80 @@ test('query keeps one metric, its value or refusal, and filters cases', () => {
 test('a detached job reads running, lost, done or failed from its files', async () => {
   const home = await mkdtemp(join(tmpdir(), 'doubletake-jobs-'));
   process.env.DOUBLETAKE_HOME = home;
+  const jobs = join(home, 'jobs');
+  // A live process whose command line names the job, as the detached shell's does.
+  const shell = spawn('sh', ['-c', 'sleep 30', join(jobs, 'exp_a')], { stdio: 'ignore' });
   try {
-    const jobs = join(home, 'jobs');
-    await Bun.write(join(jobs, 'exp_a.json'), JSON.stringify({ id: 'exp_a', pid: process.pid }));
+    await mkdir(jobs, { recursive: true });
+    await writeFile(join(jobs, 'exp_a.json'), JSON.stringify({ id: 'exp_a', pid: shell.pid }));
     await writeFile(join(jobs, 'exp_a.log'), 'one\ntwo\n');
     expect(await progress('exp_a')).toMatchObject({ state: 'running', log: ['one', 'two'] });
-    await writeFile(join(jobs, 'exp_b.json'), JSON.stringify({ id: 'exp_b', pid: 2 ** 22 + 7 }));
+    // A pid that is alive but runs something else (recycled) is not the job.
+    await writeFile(join(jobs, 'exp_b.json'), JSON.stringify({ id: 'exp_b', pid: process.pid }));
     expect((await progress('exp_b')).state).toBe('lost');
     await writeFile(join(jobs, 'exp_a.exit'), '5\n');
     await writeFile(join(jobs, 'exp_a.out'), JSON.stringify({ id: 'exp_a', decided: false }));
     expect(await progress('exp_a')).toMatchObject({ state: 'done', exit: 5, experiment: { id: 'exp_a' } });
-    await writeFile(join(jobs, 'exp_a.exit'), '1\n');
-    expect((await progress('exp_a')).state).toBe('failed');
+    for (const code of ['1', '127', '143', '255']) {
+      await writeFile(join(jobs, 'exp_a.exit'), `${code}\n`);
+      expect((await progress('exp_a')).state).toBe('failed');
+    }
     expect(progress('exp_none')).rejects.toThrow('no detached job');
   } finally {
+    shell.kill();
     delete process.env.DOUBLETAKE_HOME;
     await rm(home, { recursive: true, force: true });
   }
 });
 
-test('a tool result carries JSON as structuredContent (a list under rows) and look’s screenshot as an image', async () => {
+test('ids that could name another path, a reused id and an injected app id are refused', async () => {
+  for (const id of ['../x', 'a/b', '', 'exp a', 'x'.repeat(65)])
+    expect(() => jobId(id)).toThrow('not an experiment id');
+  expect(progress('../../etc/passwd')).rejects.toThrow('not an experiment id');
+  const home = await mkdtemp(join(tmpdir(), 'doubletake-jobs-'));
+  process.env.DOUBLETAKE_HOME = home;
+  try {
+    await mkdir(join(home, 'jobs'), { recursive: true });
+    await writeFile(join(home, 'jobs', 'exp_dup.json'), '{}');
+    expect(detach(['bench'], 'exp_dup')).rejects.toThrow('job exp_dup exists already');
+    await mkdir(join(home, 'experiments', 'exp_old'), { recursive: true });
+    expect(detach(['bench'], 'exp_old')).rejects.toThrow('experiment exp_old exists already');
+  } finally {
+    delete process.env.DOUBLETAKE_HOME;
+    await rm(home, { recursive: true, force: true });
+  }
+  expect(checkAppId('dev.doubletake.sample')).toBe('dev.doubletake.sample');
+  for (const id of ['x; rm -rf /', 'a b', '$(id)', '-n', '']) expect(() => checkAppId(id)).toThrow('not an app id');
+});
+
+test('a tool result: stdout JSON as structuredContent, even beside stderr on a refusal; only the server’s image', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'doubletake-look-'));
   try {
     const png = join(dir, 'x.png');
     await writeFile(png, Buffer.from([0x89, 0x50]));
-    const look = await toolResult(JSON.stringify({ screenshot: png, elements: [] }), false);
+    const look = await toolResult({
+      out: JSON.stringify({ screenshot: png, elements: [] }),
+      err: '',
+      error: false,
+      image: png,
+    });
     expect(look.structuredContent).toEqual({ screenshot: png, elements: [] });
     expect(look.content[1]).toEqual({ type: 'image', data: 'iVA=', mimeType: 'image/png' });
-    expect((await toolResult('[{"case":"a"}]', false)).structuredContent).toEqual({ rows: [{ case: 'a' }] });
-    const text = await toolResult('a verdict, in words', false);
-    expect(text.structuredContent).toBeUndefined();
-    expect(text.content).toEqual([{ type: 'text', text: 'a verdict, in words' }]);
+    // A screenshot path inside some other tool's JSON (a report) is never read.
+    const report = await toolResult({ out: JSON.stringify({ screenshot: '/etc/hosts' }), err: '', error: false });
+    expect(report.content).toHaveLength(1);
+    // A refused check (exit 4) prints its record on stdout and the refusal on stderr: the record stays structured.
+    const refused = await toolResult({
+      out: '{"id":"exp_1","series":[]}',
+      err: 'refused (Background): busy',
+      error: false,
+    });
+    expect(refused.structuredContent).toEqual({ id: 'exp_1', series: [] });
+    const failed = await toolResult({ out: '', err: 'doubletake: no such file', error: true });
+    expect(failed.content).toEqual([{ type: 'text', text: 'doubletake: no such file' }]);
+    expect((await toolResult({ out: '[{"case":"a"}]', err: '', error: false })).structuredContent).toEqual({
+      rows: [{ case: 'a' }],
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
