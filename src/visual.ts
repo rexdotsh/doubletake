@@ -24,16 +24,20 @@ export async function decodeFrames(file: string): Promise<Uint8Array[]> {
   return resample(await decodeTimed(file));
 }
 
-/** The 60 fps slots from 0 to the last frame's time, each the last frame shown at or before it (the first before it). */
+/**
+ * The 60 fps slots from 0 up to and including the first one at or after the last frame's time, so a final frame
+ * off the grid is kept; each slot is the last frame shown at or before it (the first frame before any).
+ */
 export function resample({ frames, times }: { frames: Uint8Array[]; times: number[] }): Uint8Array[] {
   const last = times.at(-1);
   if (last === undefined) return [];
   const out: Uint8Array[] = [];
   let k = 0;
-  for (let slot = 0; (slot * 1000) / FPS <= last; slot++) {
+  for (let slot = 0; ; slot++) {
     const t = (slot * 1000) / FPS;
     while (k + 1 < times.length && get(times, k + 1) <= t) k++;
     out.push(get(frames, k));
+    if (t >= last) break;
   }
   return out;
 }

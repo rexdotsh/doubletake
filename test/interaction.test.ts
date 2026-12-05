@@ -339,6 +339,15 @@ test('a variable-rate recording resamples to 60 fps by presentation time, each s
   expect(slots.map((f) => f[0])).toEqual([1, 1, 1, 2, 2, 2, 3]);
 });
 
+test('a final frame off the 60 fps grid is kept, so a late change is not read as a settled screen', () => {
+  const [a, b, c] = [new Uint8Array([1]), new Uint8Array([2]), new Uint8Array([3])];
+  const slots = resample({ frames: [a, b, c], times: [0, 500, 2020] });
+  // 2020 ms falls between slots 121 (2016.7 ms) and 122 (2033.3 ms): slot 122 holds the last frame.
+  expect(slots).toHaveLength(123);
+  expect(slots.at(-1)?.[0]).toBe(3);
+  expect(slots.at(-2)?.[0]).toBe(2);
+});
+
 const tools = [ffmpegPath(), ffprobePath()].every((t) => spawnSync(t, ['-version']).status === 0);
 test.skipIf(!tools)('a variable-rate H.264 clip with B-frames decodes at its frames’ presentation times', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'doubletake-vfr-'));

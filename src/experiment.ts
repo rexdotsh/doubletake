@@ -384,6 +384,8 @@ async function film(o: BenchOptions, name: string): Promise<string> {
       await mkdir(join(o.dir, 'video'), { recursive: true });
       const result = await runOnce({ ...ctx, video: join(o.dir, 'video', `film-${v.role}.mp4`) });
       if (!result.video) throw new Error(`${name}: the filmed run gave no video`);
+      if (result.video.unusable)
+        throw new Error(`${name}: the filmed run's video is unusable (${result.video.unusable})`);
       clips.push({
         file: result.video.file,
         label: v.label,
