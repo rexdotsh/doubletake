@@ -1,5 +1,12 @@
 import { expect, test } from 'bun:test';
-import { isEmulatorProcess, parseAmStart, parseGfxinfo, parseMeminfo } from '../src/android.ts';
+import {
+  isEmulatorProcess,
+  parseAmStart,
+  parseGfxinfo,
+  parseMeminfo,
+  startTicks,
+  verifiedStart,
+} from '../src/android.ts';
 
 test('am start -W', () => {
   const out =
@@ -30,4 +37,32 @@ test('the emulator behind a serial: the console listener when known, else its -p
   expect(isEmulatorProcess(`${qemu} -ports 5556,5557`, 1, 'emulator-5554')).toBe(false);
   expect(isEmulatorProcess('/usr/bin/node app.js -port 5554', 1, 'emulator-5554')).toBe(false);
   expect(isEmulatorProcess(qemu, 1, 'R58M123', 1)).toBe(false);
+});
+
+test("a process's start: /proc/<pid>/stat field 22, after a name that may hold spaces", () => {
+  const stat = '4242 (dev.example app) S 460 460 0 0 -1 4194624 9 0 0 0 150 30 0 0 20 0 30 0 12345 2400';
+  expect(startTicks(stat, 4242)).toBe(12345);
+  expect(startTicks(stat, 4243)).toBeUndefined();
+  expect(startTicks('', 4242)).toBeUndefined();
+});
+
+test("a process start counts only inside its launch window, from the package's one default process", () => {
+  const launch = {
+    pkg: 'dev.example.app',
+    ticks: 22_071,
+    hz: 100,
+    window: { from: 220_600, to: 224_190 },
+    processes: ['dev.example.app'],
+  };
+  expect(verifiedStart(launch)).toEqual({ bootStart: 220_710 });
+  // A process forked before the launch (a pre-started zygote worker, an earlier run).
+  expect(verifiedStart({ ...launch, ticks: 21_000 })).toEqual({
+    startRefusal:
+      'the process started -10600 ms from the launch command, outside its 3590 ms window (a process from before the launch)',
+  });
+  expect(verifiedStart({ ...launch, processes: ['dev.example.app', 'dev.example.app:ui'] })).toHaveProperty(
+    'startRefusal',
+  );
+  expect(verifiedStart({ ...launch, processes: ['dev.example.app:ui'] })).toHaveProperty('startRefusal');
+  expect(verifiedStart({ ...launch, ticks: undefined })).toHaveProperty('startRefusal');
 });

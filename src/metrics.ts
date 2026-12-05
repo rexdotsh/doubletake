@@ -32,7 +32,7 @@ export const METRICS: Record<string, MetricInfo> = {
     unit: 'ms',
     better: 'lower',
     source:
-      "screen recording: the launch command (iOS) or the launch's first visible change (Android, whose recorder has no clock) to the frame after which the screen stays within 1% of its final image",
+      "screen recording: the process start (Android: the kernel's start time, 10 ms ticks, on screenrecord's own frame clock from Android 14) to the frame after which the screen stays within 1% of its final image",
     platforms: both,
   },
   'interaction.p50': {
