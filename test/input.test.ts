@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { find, inPoints, parseTree, promptOf } from '../src/axe.ts';
 import { validate } from '../src/bench.ts';
+import { parseDisplays, pickDisplay } from '../src/ios.ts';
 import { maestroCommands } from '../src/maestro.ts';
 
 const tap = (t: unknown) => validate({ cases: { a: { run: [{ tap: t }], primary: 'cpu.time' } } });
@@ -103,4 +104,20 @@ test('Maestro gets pixels and whole-text matches', () => {
     'tapOn:\n    point: "20,40"',
     'tapOn:\n    point: "500,1000"',
   ]);
+});
+
+test('a foldable simulator lists its displays; the one shaped like the app’s screen is picked, else none', () => {
+  const stderr = `Cannot choose between 2 displays. Specify one with --display:
+    --display=3  LCD-1 (primary-1) 2007x2853
+    --display=1  LCD (primary) 1398x2034
+Invalid argument`;
+  const displays = parseDisplays(stderr);
+  expect(displays).toEqual([
+    { id: '3', name: 'LCD-1 (primary-1)', w: 2007, h: 2853 },
+    { id: '1', name: 'LCD (primary)', w: 1398, h: 2034 },
+  ]);
+  expect(pickDisplay(displays, { w: 466, h: 678 })?.id).toBe('1');
+  expect(pickDisplay(displays, { w: 951, h: 669 })?.id).toBe('3');
+  expect(pickDisplay(displays, { w: 402, h: 874 })).toBeUndefined();
+  expect(parseDisplays('')).toEqual([]);
 });

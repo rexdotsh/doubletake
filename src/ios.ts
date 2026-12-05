@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { axe as axeInput } from './axe.ts';
-import { type Device, type Recording, logTap } from './device.ts';
+import { type Device, type Recording, Refusal, logTap } from './device.ts';
 import { parseSdkLine } from './events.ts';
 import { psTime } from './host.ts';
 import { run, stop, stream, which } from './sh.ts';
@@ -59,6 +59,28 @@ print(sec * 1000 + usec / 1000)
 // UIKit's debug log line for each touch it sends to the app's windows (down, each move, up), in the app's process.
 const TOUCH_LINE = 'Sending UIEvent type: 0; subtype: 0; to windows:';
 
+type Display = { id: string; name: string; w: number; h: number };
+
+/** The displays simctl lists when it "cannot choose between" them: `--display=<id>  <name> <w>x<h>`. */
+export function parseDisplays(stderr: string): Display[] {
+  if (!/cannot choose between/i.test(stderr)) return [];
+  return [...stderr.matchAll(/--display=(\S+)\s+(.*?)\s+(\d+)x(\d+)\s*$/gm)].map((m) => ({
+    id: m[1] ?? '',
+    name: m[2] ?? '',
+    w: Number(m[3]),
+    h: Number(m[4]),
+  }));
+}
+
+const ratio = (w: number, h: number) => Math.min(w, h) / Math.max(w, h);
+
+/** The one display whose aspect ratio is the screen's (in points, either orientation) within 1%, if only one is. */
+export function pickDisplay(displays: readonly Display[], screen: { w: number; h: number }): Display | undefined {
+  const want = ratio(screen.w, screen.h);
+  const fits = displays.filter((d) => Math.abs(ratio(d.w, d.h) - want) / want < 0.01);
+  return fits.length === 1 ? fits[0] : undefined;
+}
+
 async function processStart(pid: number): Promise<number> {
   return Number((await run('/usr/bin/python3', ['-c', PROC_START, String(pid)])).stdout.trim());
 }
@@ -106,6 +128,25 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
   let screen: { w: number; h: number } | undefined;
   const input = axe ? axeInput(axe, udid) : undefined;
   const executables = new Map<string, string>();
+  let shown: string[] | undefined;
+  /**
+   * `--display` for simctl's screenshots and recordings, on a device with more than one (a foldable): the display
+   * whose shape is the screen's AXe reads (the app's), else a refusal naming them. One display: no flag.
+   */
+  const display = async (): Promise<string[]> => {
+    if (shown) return shown;
+    const probe = await run('xcrun', ['simctl', 'io', udid, 'screenshot', '/dev/null'], { check: false });
+    const all = parseDisplays(probe.stderr);
+    if (!all.length) return (shown = []);
+    if (input) screen ??= await input.screen();
+    const picked = screen && pickDisplay(all, screen);
+    if (!picked)
+      throw new Refusal(
+        'MultipleDisplays',
+        `the simulator has ${all.length} displays (${all.map((d) => `${d.name} ${d.w}x${d.h}`).join(', ')}) and ${screen ? `none alone has the shape of the screen the app is on (${screen.w}x${screen.h} points)` : 'without AXe doubletake cannot tell which one the app is on'}`,
+      );
+    return (shown = [`--display=${picked.id}`]);
+  };
   return {
     platform: 'ios',
     id: udid,
@@ -219,7 +260,11 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
     },
     clockOffset: () => Promise.resolve(0),
     async record(path): Promise<Recording> {
-      const child = stream('xcrun', ['simctl', 'io', udid, 'recordVideo', '--codec=h264', '--force', path], () => {});
+      const child = stream(
+        'xcrun',
+        ['simctl', 'io', udid, 'recordVideo', ...(await display()), '--codec=h264', '--force', path],
+        () => {},
+      );
       const startedAt = await new Promise<number | undefined>((resolve) => {
         child.stderr?.on('data', (chunk: Buffer) => {
           if (chunk.toString().includes('Recording started')) resolve(Date.now());
@@ -241,7 +286,7 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
       await input?.acceptOpen();
     },
     async look(png) {
-      await simctl('io', udid, 'screenshot', png);
+      await simctl('io', udid, 'screenshot', ...(await display()), png);
       if (!input)
         throw new Error('the accessibility tree on the iOS Simulator needs AXe: brew install cameroncooke/axe/axe');
       return input.tree();
