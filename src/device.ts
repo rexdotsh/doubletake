@@ -2,6 +2,7 @@ import type { Platform } from './metrics.ts';
 import { sleep, stop, stream } from './sh.ts';
 import type { SdkEvent } from './events.ts';
 import type { ThreadCpu } from './threads.ts';
+import type { InputTrace } from './perfetto.ts';
 
 export type Launched = {
   /** When the app process started, host clock (ms since the epoch). */
@@ -77,9 +78,20 @@ export interface Device {
   frames?: { reset(appId: string): Promise<void>; read(appId: string): Promise<Frames> };
   /**
    * Taps and swipes in order: AXe on the iOS Simulator, adb on Android (Maestro for a tap on an element).
-   * `alerts`: system prompt buttons to tap first when a prompt covers the app (iOS).
+   * `alerts`: system prompt buttons to tap first when a prompt covers the app (iOS). `sent` is called as each
+   * action's own command returns, with when it began and returned (host clock), where actions go one command each.
    */
-  input(appId: string, actions: readonly Action[], alerts?: readonly string[]): Promise<void>;
+  input(
+    appId: string,
+    actions: readonly Action[],
+    alerts?: readonly string[],
+    sent?: (start: number, done: number) => void,
+  ): Promise<void>;
+  /**
+   * Starts recording touch-downs and the app's frames for tap latency (Android: a Perfetto trace), untimed, right
+   * before a window; `stop` ends it after the window. Without it, tap latency comes from the log and a recording.
+   */
+  traceInput?(pid: number): Promise<{ stop(): Promise<InputTrace> }>;
   /** Reads what input needs (the screen's geometry) at an untimed moment, right before a timed window. */
   prepareInput?(): Promise<void>;
 }

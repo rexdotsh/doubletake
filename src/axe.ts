@@ -175,12 +175,19 @@ export function axe(bin: string, udid: string) {
      * Taps and swipes. Element taps wait up to 10 s for their element. With `alerts`, a system prompt that
      * covers the app is answered first. AXe returns when the gesture ends, not when the screen settles.
      */
-    async input(screen: { w: number; h: number }, actions: readonly Action[], alerts: readonly string[] = []) {
+    async input(
+      screen: { w: number; h: number },
+      actions: readonly Action[],
+      alerts: readonly string[] = [],
+      sent?: (start: number, done: number) => void,
+    ) {
       if (alerts.length) await clearPrompts(alerts);
       for (const a of actions) {
+        const start = Date.now();
         if ('tap' in a) {
           if (isPoint(a.tap)) await tapAt(inPoints(a.tap, screen));
           else await tapTarget(a.tap, alerts);
+          sent?.(start, Date.now());
           continue;
         }
         const [from, to] = [inPoints(a.swipe.from, screen), inPoints(a.swipe.to, screen)];
@@ -194,6 +201,7 @@ export function axe(bin: string, udid: string) {
           '--udid',
           udid,
         ]);
+        sent?.(start, Date.now());
       }
     },
   };

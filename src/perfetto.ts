@@ -1,0 +1,191 @@
+import type { Change } from './interaction.ts';
+
+// Just enough of a Perfetto trace for tap latency: touch-downs from Android's input trace (API 35+) and an app's
+// frames from SurfaceFlinger's FrameTimeline, read without trace_processor. Field numbers are from Perfetto's
+// protos (trace_packet, clock_snapshot, frameworks_native_trace_packet, winscope android_input_event).
+
+/** The trace config: input events and frame timelines, nothing else. */
+export const INPUT_TRACE_CONFIG = `buffers { size_kb: 16384 fill_policy: DISCARD }
+data_sources { config { name: "android.input.inputevent" android_input_event_config { mode: TRACE_MODE_TRACE_ALL } } }
+data_sources { config { name: "android.surfaceflinger.frametimeline" } }
+duration_ms: 600000
+`;
+
+type Field = { n: number; v: number; bytes?: Uint8Array };
+
+function varint(buf: Uint8Array, at: number): [value: number, next: number] {
+  let value = 0;
+  let scale = 1;
+  for (let i = at; i < buf.length; i++) {
+    const b = buf[i] ?? 0;
+    // Plain arithmetic: nanosecond clocks since boot stay far below 2^53.
+    value += (b & 0x7f) * scale;
+    scale *= 128;
+    if (b < 0x80) return [value, i + 1];
+  }
+  throw new Error('a Perfetto trace ends inside a varint: the file is cut short');
+}
+
+function* fields(buf: Uint8Array): Generator<Field> {
+  let at = 0;
+  while (at < buf.length) {
+    const [key, next] = varint(buf, at);
+    at = next;
+    const n = Math.floor(key / 8);
+    const wire = key & 7;
+    if (wire === 0) {
+      const [v, after] = varint(buf, at);
+      at = after;
+      yield { n, v };
+    } else if (wire === 2) {
+      const [length, after] = varint(buf, at);
+      if (after + length > buf.length)
+        throw new Error('a Perfetto trace field runs past its end: the file is cut short');
+      yield { n, v: length, bytes: buf.subarray(after, after + length) };
+      at = after + length;
+    } else if (wire === 1) {
+      const view = new DataView(buf.buffer, buf.byteOffset + at, 8);
+      yield { n, v: view.getUint32(0, true) + view.getUint32(4, true) * 2 ** 32 };
+      at += 8;
+    } else if (wire === 5) {
+      yield { n, v: new DataView(buf.buffer, buf.byteOffset + at, 4).getUint32(0, true) };
+      at += 4;
+    } else
+      throw new Error(`a Perfetto trace has wire type ${wire}: not a trace, or a format this reader does not know`);
+  }
+}
+
+/** The fields of a message as a map from number to its last value, or every value for `repeated`. */
+function message(buf: Uint8Array): Map<number, Field[]> {
+  const out = new Map<number, Field[]>();
+  for (const f of fields(buf)) out.set(f.n, [...(out.get(f.n) ?? []), f]);
+  return out;
+}
+const one = (m: Map<number, Field[]>, n: number) => m.get(n)?.at(-1);
+
+const REALTIME = 1;
+const MONOTONIC = 3;
+const BOOTTIME = 6;
+const ACTION_DOWN = 0;
+const SOURCE_TOUCHSCREEN = 0x1002;
+const PRESENT_DROPPED = 4;
+const PRESENT_UNKNOWN = 5;
+
+/**
+ * What a trace says about taps and one app's frames, in ms of CLOCK_MONOTONIC (input events' own clock).
+ * `realtime`: CLOCK_MONOTONIC minus the device's wall clock, ms, to place a host-timed moment on the trace.
+ */
+export type InputTrace = { downs: number[]; frames: Change[]; realtime: number };
+
+/**
+ * Reads touch-downs (every touchscreen ACTION_DOWN, in order) and the frames of process `pid`, each from its
+ * start to its display frame's present (a surface frame's own end is only its buffer being ready). A dropped
+ * frame was never shown and is left out; one whose present is unknown (an invalid fence, where SurfaceFlinger
+ * writes its own CPU time) or whose display frame is missing is kept as `unverified`, so a tap it could have
+ * answered is refused rather than timed from a later frame.
+ */
+export function parseInputTrace(trace: Uint8Array, pid: number): InputTrace {
+  const packets = [...fields(trace)].filter((f) => f.n === 1 && f.bytes).map((f) => message(f.bytes ?? trace));
+  // Packet timestamps are in their sequence's default clock (BOOTTIME unless set): map them to MONOTONIC.
+  const clocks = new Map<number, number>();
+  let primary = BOOTTIME;
+  for (const p of packets) {
+    const snapshot = one(p, 6)?.bytes;
+    if (!snapshot || clocks.size) continue;
+    const s = message(snapshot);
+    primary = one(s, 2)?.v ?? BOOTTIME;
+    for (const c of s.get(1) ?? []) {
+      const clock = message(c.bytes ?? trace);
+      const id = one(clock, 1)?.v;
+      const t = one(clock, 2)?.v;
+      if (id !== undefined && t !== undefined) clocks.set(id, t);
+    }
+  }
+  const mono = clocks.get(MONOTONIC);
+  const wall = clocks.get(REALTIME);
+  if (mono === undefined || wall === undefined)
+    throw new Error('the trace has no clock snapshot with CLOCK_MONOTONIC and CLOCK_REALTIME');
+  const defaults = new Map<number, number>();
+  const toMs = (ts: number, clock: number) => {
+    const at = clocks.get(clock);
+    if (at === undefined) throw new Error(`the trace times a packet with clock ${clock}, which its snapshot lacks`);
+    return (ts - at + mono) / 1e6;
+  };
+  const downs: number[] = [];
+  // Open frames by cookie: an app's surface frames (start, display frame token) and every display frame (token).
+  const open = new Map<
+    number,
+    { begun: number; token: number; unknown: boolean } | { display: number; unknown: boolean }
+  >();
+  const surfaces: { begun: number; token: number; unknown: boolean }[] = [];
+  const presents = new Map<number, { t: number; unknown: boolean }>();
+  const dropped = new Set<number>();
+  for (const p of packets) {
+    const sequence = one(p, 10)?.v ?? 0;
+    const packetDefaults = one(p, 59)?.bytes;
+    if (packetDefaults) defaults.set(sequence, one(message(packetDefaults), 58)?.v ?? primary);
+    const ts = one(p, 8)?.v;
+    const clock = one(p, 58)?.v ?? defaults.get(sequence) ?? primary;
+    const input = inputEvent(p);
+    if (input) {
+      const event = message(input);
+      const motion = one(event, 1)?.bytes ?? one(event, 2)?.bytes;
+      if (motion) {
+        const m = message(motion);
+        const time = one(m, 2)?.v;
+        if (
+          ((one(m, 4)?.v ?? -1) & 0xff) === ACTION_DOWN &&
+          ((one(m, 3)?.v ?? 0) & SOURCE_TOUCHSCREEN) === SOURCE_TOUCHSCREEN &&
+          time !== undefined
+        )
+          downs.push(time / 1e6);
+      }
+    }
+    if (ts === undefined) continue;
+    const t = toMs(ts, clock);
+    const timeline = one(p, 76)?.bytes;
+    if (!timeline) continue;
+    const event = message(timeline);
+    const surface = one(event, 4)?.bytes;
+    if (surface) {
+      const a = message(surface);
+      const [cookie, token, present] = [one(a, 1)?.v, one(a, 3)?.v, one(a, 6)?.v];
+      if (one(a, 4)?.v === pid && present !== PRESENT_DROPPED && cookie !== undefined && token !== undefined)
+        open.set(cookie, { begun: t, token, unknown: present === PRESENT_UNKNOWN });
+    }
+    const display = one(event, 2)?.bytes;
+    if (display) {
+      const d = message(display);
+      const [cookie, token, present] = [one(d, 1)?.v, one(d, 2)?.v, one(d, 4)?.v];
+      if (cookie !== undefined && token !== undefined && present !== PRESENT_DROPPED)
+        open.set(cookie, { display: token, unknown: present === PRESENT_UNKNOWN });
+      else if (token !== undefined) dropped.add(token);
+    }
+    const frameEnd = one(event, 5)?.bytes;
+    const cookie = frameEnd ? one(message(frameEnd), 1)?.v : undefined;
+    const started = cookie === undefined ? undefined : open.get(cookie);
+    if (cookie === undefined || !started) continue;
+    open.delete(cookie);
+    if ('display' in started) presents.set(started.display, { t, unknown: started.unknown });
+    else surfaces.push(started);
+  }
+  const frames = surfaces.flatMap(({ begun, token, unknown }): Change[] => {
+    if (dropped.has(token)) return [];
+    const present = presents.get(token);
+    if (!present) return [{ begun, shown: begun, unverified: true }];
+    return unknown || present.unknown ? [{ begun, shown: present.t, unverified: true }] : [{ begun, shown: present.t }];
+  });
+  return {
+    downs: downs.toSorted((a, b) => a - b),
+    frames: frames.toSorted((a, b) => a.shown - b.shown),
+    realtime: (mono - wall) / 1e6,
+  };
+}
+
+/** The AndroidInputEvent of a packet: its own field before Android 16, inside winscope_extensions after. */
+function inputEvent(p: Map<number, Field[]>): Uint8Array | undefined {
+  const direct = one(p, 106)?.bytes;
+  if (direct) return direct;
+  const extensions = one(p, 112)?.bytes;
+  return extensions ? one(message(extensions), 5)?.bytes : undefined;
+}

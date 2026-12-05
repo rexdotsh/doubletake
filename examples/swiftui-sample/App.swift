@@ -1,7 +1,7 @@
 import SwiftUI
 
 // SLOW=1 at build time (`-D SLOW`) makes the "before" app: 300 ms of main-thread work before the first
-// screen, and heavier rows.
+// screen, heavier rows, and 100 ms of work in the button's tap before the screen answers it.
 @main
 struct SampleApp: App {
   init() { Doubletake.start() }
@@ -16,11 +16,25 @@ func busy(_ ms: Double) {
 
 struct ContentView: View {
   @State private var ready = false
+  @State private var on = false
   var body: some View {
     Group {
       if ready {
-        List(0..<2000, id: \.self) { i in
-          Row(index: i)
+        VStack(spacing: 0) {
+          Button {
+            Doubletake.mark("tap")
+            #if SLOW
+              busy(100)
+            #endif
+            on.toggle()
+          } label: {
+            (on ? Color.black : Color.gray).frame(maxWidth: .infinity).frame(height: 160)
+          }
+          .buttonStyle(NoHighlight())
+          .accessibilityIdentifier("toggle")
+          List(0..<2000, id: \.self) { i in
+            Row(index: i)
+          }
         }
         .onAppear { DispatchQueue.main.async { Doubletake.mark("home") } }
       } else {
@@ -34,6 +48,11 @@ struct ContentView: View {
       ready = true
     }
   }
+}
+
+// No press highlight: the first change a tap makes is its action's, so the planted delay shows in it.
+struct NoHighlight: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View { configuration.label }
 }
 
 struct Row: View {

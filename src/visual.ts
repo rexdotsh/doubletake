@@ -16,19 +16,35 @@ export function ffmpegPath(): string {
 }
 
 /** Decodes a video to small gray frames at a constant 60 fps (variable-rate frames are repeated). */
-export function decodeFrames(file: string): Promise<Uint8Array[]> {
+export async function decodeFrames(file: string): Promise<Uint8Array[]> {
+  return (await decode(file, 'error', ['-vf', `fps=${FPS},scale=${WIDTH}:${HEIGHT},format=gray`])).frames;
+}
+
+/**
+ * Decodes every frame the recorder wrote, at its own time (ms from the start of the video). The simulator's
+ * recorder writes a frame only when the screen changed, so a frame's time is when that change was on screen.
+ */
+export async function decodeTimed(file: string): Promise<{ frames: Uint8Array[]; times: number[] }> {
+  // showinfo prints each frame's time at the info level.
+  const { frames, stderr } = await decode(file, 'info', [
+    '-fps_mode',
+    'passthrough',
+    '-vf',
+    `scale=${WIDTH}:${HEIGHT},format=gray,showinfo`,
+  ]);
+  const times = [...stderr.matchAll(/\bpts_time:\s*(-?[\d.]+)/g)].map((m) => Number(m[1]) * 1000);
+  if (times.length !== frames.length)
+    throw new Error(`ffmpeg gave ${frames.length} frames and ${times.length} frame times for ${file}`);
+  return { frames, times };
+}
+
+function decode(
+  file: string,
+  level: 'error' | 'info',
+  filter: readonly string[],
+): Promise<{ frames: Uint8Array[]; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const args = [
-      '-v',
-      'error',
-      '-i',
-      file,
-      '-vf',
-      `fps=${FPS},scale=${WIDTH}:${HEIGHT},format=gray`,
-      '-f',
-      'rawvideo',
-      '-',
-    ];
+    const args = ['-hide_banner', '-v', level, '-i', file, ...filter, '-f', 'rawvideo', '-'];
     const child = spawn(ffmpegPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let stderr = '';
@@ -36,17 +52,18 @@ export function decodeFrames(file: string): Promise<Uint8Array[]> {
     child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
     child.on('error', reject);
     child.on('close', (code) => {
-      if (code !== 0) return reject(new Error(`ffmpeg could not decode ${file}: ${stderr.trim()}`));
+      if (code !== 0)
+        return reject(new Error(`ffmpeg could not decode ${file}: ${stderr.trim().split('\n').slice(-5).join('\n')}`));
       const all = Buffer.concat(chunks);
       const size = WIDTH * HEIGHT;
       const frames: Uint8Array[] = [];
       for (let at = 0; at + size <= all.length; at += size) frames.push(all.subarray(at, at + size));
-      resolve(frames);
+      resolve({ frames, stderr });
     });
   });
 }
 
-function mask(ignore: readonly Region[]): Uint8Array {
+export function mask(ignore: readonly Region[]): Uint8Array {
   const keep = new Uint8Array(WIDTH * HEIGHT).fill(1);
   for (const [x, y, w, h] of ignore)
     for (let row = Math.floor(y * HEIGHT); row < Math.min(HEIGHT, Math.ceil((y + h) * HEIGHT)); row++)
@@ -55,15 +72,15 @@ function mask(ignore: readonly Region[]): Uint8Array {
   return keep;
 }
 
-function changed(a: Uint8Array, b: Uint8Array, keep: Uint8Array): boolean {
+export function changed(a: Uint8Array, b: Uint8Array, keep: Uint8Array, level = LEVEL, share = SHARE): boolean {
   let count = 0;
   let total = 0;
   for (let i = 0; i < a.length; i++) {
     if (!keep[i]) continue;
     total++;
-    if (Math.abs(get(a, i) - get(b, i)) > LEVEL) count++;
+    if (Math.abs(get(a, i) - get(b, i)) > level) count++;
   }
-  return count > total * SHARE;
+  return count > total * share;
 }
 
 export type Visual = { first: number; complete: number; frames: number };

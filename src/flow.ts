@@ -3,6 +3,7 @@ import type { Step } from './bench.ts';
 import { ms } from './bench.ts';
 import type { Action, Device, Launched, LogTap } from './device.ts';
 import type { SdkEvent } from './events.ts';
+import type { Input } from './interaction.ts';
 import { maestro } from './maestro.ts';
 import { run, sleep } from './sh.ts';
 
@@ -20,6 +21,8 @@ export type FlowState = {
   launched?: Launched;
   /** The bench's `alerts`: system prompt buttons input taps first. */
   alerts?: readonly string[];
+  /** Set for a timed window that measures taps: each action sent, in order. */
+  inputs?: Input[];
 };
 
 export async function launch(state: FlowState): Promise<Launched> {
@@ -51,8 +54,21 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
     state.since = Date.now() + state.offset;
     await action();
   };
+  // A step that can move the screen ends the time a tap before it may be answered in.
+  const moves = async (step: () => Promise<unknown>) => {
+    const start = Date.now();
+    await step();
+    state.inputs?.push({ kind: 'step', start, done: Date.now() });
+  };
   const flush = async () => {
-    if (batch.length) await act(() => state.device.input(state.appId, batch, state.alerts));
+    const sent = batch.map((a): Input => ({ kind: 'tap' in a ? 'tap' : 'swipe' }));
+    let next = 0;
+    const done = (start: number, at: number) => {
+      const input = sent[next++];
+      if (input) Object.assign(input, { start, done: at });
+    };
+    if (batch.length) await act(() => state.device.input(state.appId, batch, state.alerts, done));
+    state.inputs?.push(...sent);
     batch = [];
   };
   for (const step of steps) {
@@ -62,9 +78,9 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
       continue;
     }
     await flush();
-    if (step === 'launch') await launch(state);
-    else if (step === 'terminate') await state.device.terminate(state.appId);
-    else if ('open' in step) await act(() => state.device.openUrl(step.open));
+    if (step === 'launch') await moves(() => launch(state));
+    else if (step === 'terminate') await moves(() => state.device.terminate(state.appId));
+    else if ('open' in step) await moves(() => act(() => state.device.openUrl(step.open)));
     else if ('wait' in step) {
       const name = step.wait.slice('mark:'.length);
       const pid = state.launched?.pid;
@@ -75,8 +91,9 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
         (e.pid === undefined || pid === undefined || e.pid === pid);
       state.consumed.add(await state.tap.waitFor(match, state.since, step.timeout ? ms(step.timeout) : 30_000));
     } else if ('sleep' in step) await sleep(ms(step.sleep));
-    else if ('maestro' in step) await act(() => maestro(state.device.id, resolve(state.dir, step.maestro), step.env));
-    else if ('shell' in step) await act(() => run('sh', ['-c', step.shell], { cwd: state.dir }));
+    else if ('maestro' in step)
+      await moves(() => act(() => maestro(state.device.id, resolve(state.dir, step.maestro), step.env)));
+    else if ('shell' in step) await moves(() => act(() => run('sh', ['-c', step.shell], { cwd: state.dir })));
     else if ('repeat' in step) for (let i = 0; i < step.times; i++) await runSteps(step.repeat, state);
   }
   await flush();

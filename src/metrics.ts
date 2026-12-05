@@ -35,6 +35,32 @@ export const METRICS: Record<string, MetricInfo> = {
       "screen recording: the launch command (iOS) or the launch's first visible change (Android, whose recorder has no clock) to the frame after which the screen stays within 1% of its final image",
     platforms: both,
   },
+  'interaction.p50': {
+    unit: 'ms',
+    better: 'lower',
+    source:
+      "each tap in the run, from the finger's touch to the first change on screen, median. iOS: the app's own touch dispatch (UIKit's debug log) to the recording's first frame that differs, on the recorder's clock (aligned by its start message: a constant offset of some ms, alike on both sides, so compare sides, not tools); Android: the input trace's touch-down to the app's first frame presented after it (Perfetto FrameTimeline, API 35+)",
+    platforms: both,
+  },
+  'interaction.p95': {
+    unit: 'ms',
+    better: 'lower',
+    source: 'as interaction.p50, the 95th percentile (nearest rank) of the taps in the run; refused below 20 taps',
+    platforms: both,
+  },
+  'interaction.n': {
+    unit: 'count',
+    better: 'higher',
+    source: 'taps measured in the run (a tap that changed nothing refuses every tap metric)',
+    platforms: both,
+  },
+  'interaction.settle': {
+    unit: 'ms',
+    better: 'lower',
+    source:
+      "each tap in the run, from the finger's touch to its last change before the screen held still for 300 ms (iOS: the recording; Android: the app's frames), median",
+    platforms: both,
+  },
   'run.duration': {
     unit: 'ms',
     better: 'lower',

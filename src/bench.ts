@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { MIN_TAIL } from './interaction.ts';
 import { METRICS, metricInfo } from './metrics.ts';
 import { PROBE_METRICS, type ProbeConfig, probeConfig } from './probe.ts';
 import { get, isRecord } from './util.ts';
@@ -72,6 +73,20 @@ export type CaseKind = 'launch' | 'run' | 'idle';
 /** Every step, the ones inside repeats included. */
 export function allSteps(flow: readonly Step[]): Step[] {
   return flow.flatMap((s) => (typeof s === 'object' && 'repeat' in s ? allSteps(s.repeat) : [s]));
+}
+
+/** Taps a flow sends, repeats counted out. */
+function tapCount(flow: readonly Step[]): number {
+  return flow.reduce(
+    (n, s) =>
+      n +
+      (typeof s === 'object' && 'repeat' in s
+        ? s.times * tapCount(s.repeat)
+        : typeof s === 'object' && 'tap' in s
+          ? 1
+          : 0),
+    0,
+  );
 }
 
 export function caseKind(c: Case): CaseKind {
@@ -269,12 +284,26 @@ function parseCase(value: unknown, where: string): Case {
   const declared = [c.primary, ...(Array.isArray(c.metrics) ? c.metrics : [])];
   if (declared.some((m) => typeof m === 'string' && m.startsWith('phase.')) && launch?.timeline !== true)
     throw new Error(`${where}: phase.* metrics need a launch case with launch.timeline: true`);
+  const run = optional(c.run, (v) => steps(v, `${where}.run`));
+  if (declared.some((m) => typeof m === 'string' && m.startsWith('interaction.'))) {
+    const taps = tapCount(run ?? []);
+    if (!taps) throw new Error(`${where}: interaction.* metrics need a run case whose run taps`);
+    // On iOS they come from a recording of every run: a timing primary must not sit in filmed blocks.
+    if (typeof c.primary !== 'string' || !c.primary.startsWith('interaction.'))
+      throw new Error(
+        `${where}: a case with interaction.* metrics needs an interaction.* primary (its runs are filmed on iOS)`,
+      );
+    if (declared.includes('interaction.p95') && taps < MIN_TAIL)
+      throw new Error(
+        `${where}: interaction.p95 needs at least ${MIN_TAIL} taps in the run (it has ${taps}): repeat the tap`,
+      );
+  }
   return {
     primary: metric(c.primary, `${where}.primary`),
     metrics: optional(c.metrics, (v) => list(v, `${where}.metrics`).map((m) => metric(m, `${where}.metrics`))),
     launch,
     setup: optional(c.setup, (v) => steps(v, `${where}.setup`)),
-    run: optional(c.run, (v) => steps(v, `${where}.run`)),
+    run,
     idle: optional(c.idle, (v) => duration(v, `${where}.idle`)),
     runs: optional(c.runs, (v) => count(v, `${where}.runs`)),
     bound: optional(c.bound, (v) => (pct(string(v, `${where}.bound`)), string(v, `${where}.bound`))),

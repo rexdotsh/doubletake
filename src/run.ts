@@ -6,16 +6,40 @@ import { countersIn, marksIn, ofProcess } from './events.ts';
 import { type FlowState, launch, runSteps } from './flow.ts';
 import { PROBE_METRICS, type ProbeDetail, type ProbeSession, probeValues } from './probe.ts';
 import { THREAD_METRICS, threadCpu } from './threads.ts';
+import {
+  INTERACTION_METRICS,
+  type Input,
+  type Response,
+  type Tap,
+  interactionValues,
+  responses,
+  screenChanges,
+  tapDowns,
+  touchDowns,
+} from './interaction.ts';
 import { phaseMetric, phaseRefusal, phasesOf } from './timeline.ts';
 import { sleep } from './sh.ts';
-import { type Region, type Transition, VIDEO_FPS, decodeFrames, transition, visualTimes } from './visual.ts';
+import {
+  type Region,
+  type Transition,
+  VIDEO_FPS,
+  decodeFrames,
+  decodeTimed,
+  transition,
+  visualTimes,
+} from './visual.ts';
 
 type RunValues = Record<string, number>;
 /** A failed run whose recorder may still be running: nothing measured after it would be valid, so it ends a check. */
 export class RecorderStuck extends Error {}
 
-/** A run's recording, if filmed, and when its action began (host clock). */
-type Filmed = { recording?: Recording; action: number; probe?: ProbeDetail };
+/**
+ * A run's recording, if filmed, and when its action began (host clock); `taps`: touch-downs to time on the
+ * recording, or `responses` already timed from a trace.
+ */
+type Filmed = { recording?: Recording; action: number; probe?: ProbeDetail; taps?: Tap[]; responses?: Response[] };
+/** What a run started that must stop even when the run fails. */
+type Filming = { recording?: Recording; trace?: { stop(): Promise<unknown> } };
 /** A measured window and the start of the app process in it, device clock. */
 type Window = { from: number; to: number; launched: number; pid: number };
 export type RunResult = {
@@ -26,6 +50,8 @@ export type RunResult = {
   video?: { file: string; first: number; seconds: number; events?: Transition['events'] };
   /** What the app's probe saw in the window: renders by component, requests. */
   probe?: ProbeDetail;
+  /** Each tap's response, ms from its touch-down, when the case measures taps. */
+  taps?: Response[];
 };
 
 export type RunContext = {
@@ -73,9 +99,12 @@ const declared = (c: Case, metrics: readonly string[]) =>
   [c.primary, ...(c.metrics ?? [])].filter((m) => metrics.includes(m));
 const declares = (c: Case, metrics: readonly string[]) => declared(c, metrics).length > 0;
 
-/** A visual metric needs a recording of every run; so does a run asked to be filmed. */
-export function filmed(c: Case): boolean {
-  return declares(c, VISUAL) || c.launch?.visual === true;
+/**
+ * A visual metric needs a recording of every run; so does a run asked to be filmed, and tap latency on a device
+ * that cannot trace its frames (the iOS Simulator).
+ */
+export function filmed(c: Case, device: Pick<Device, 'traceInput'>): boolean {
+  return declares(c, VISUAL) || c.launch?.visual === true || (declares(c, INTERACTION_METRICS) && !device.traceInput);
 }
 
 function refuse(refused: Record<string, string>, metrics: readonly string[], why: string): void {
@@ -148,13 +177,17 @@ async function analyseVideo(
   bench: Bench,
   c: Case,
   action: number,
-): Promise<RunResult['video']> {
+  taps?: Tap[],
+): Promise<Pick<RunResult, 'video' | 'taps'>> {
   const launchCase = caseKind(c) === 'launch';
+  // The recorder writes a frame only on a change: the screen stays as its last frame until the recording stops.
+  const stoppedAt = Date.now();
   const file = await recording.stop().catch((error: unknown) => {
     throw new RecorderStuck(
       `the recording could not be stopped: ${error instanceof Error ? error.message : String(error)}`,
     );
   });
+  const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
   const frames = await decodeFrames(file);
   const seconds = frames.length / VIDEO_FPS;
   let events: Transition['events'] | undefined;
@@ -189,7 +222,7 @@ async function analyseVideo(
     const { first, visual, refusal } = clockless(frames, bench.ignore, launchCase, launchAt);
     if (launchCase && visual !== undefined) values['launch.visual'] = visual;
     if (launchCase && refusal) refused['launch.visual'] = refusal;
-    return { file, first, seconds, events };
+    return { video: { file, first, seconds, events }, taps: timed };
   }
   const at = Math.max(0, action - recording.startedAt);
   try {
@@ -199,7 +232,44 @@ async function analyseVideo(
     if (!(error instanceof Refusal)) throw error;
     if (launchCase) refused['launch.visual'] = `${error.validator}: ${error.message}`;
   }
-  return { file, first: at / 1000, seconds, events };
+  return { video: { file, first: at / 1000, seconds, events }, taps: timed };
+}
+
+/** Tap metrics from a recording with a clock: each touch-down (host clock) against the frames' own times. */
+async function tapsOnVideo(
+  file: string,
+  recording: Recording,
+  stoppedAt: number,
+  taps: readonly Tap[],
+  ignore: readonly Region[] | undefined,
+  values: RunValues,
+  refused: Record<string, string>,
+): Promise<Response[] | undefined> {
+  const startedAt = recording.startedAt;
+  if (startedAt === undefined) throw new Error('tap latency from a recording needs its start clock');
+  const { frames, times } = await decodeTimed(file);
+  const changes = screenChanges(frames, times, ignore);
+  return tapMetrics(
+    () =>
+      responses(
+        taps.map((t) => ({ at: t.at - startedAt, until: t.until - startedAt })),
+        changes,
+      ),
+    values,
+    refused,
+  );
+}
+
+function tapMetrics(measure: () => Response[], values: RunValues, refused: Record<string, string>) {
+  try {
+    const measured = measure();
+    interactionValues(measured, values, refused);
+    return measured;
+  } catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
+    return undefined;
+  }
 }
 
 /** How much earlier than the recorder's start says a launch's first change may show: its encoder start-up. */
@@ -244,7 +314,7 @@ async function launchRun(
   state: FlowState,
   values: RunValues,
   refused: Record<string, string>,
-  filming: { recording?: Recording },
+  filming: Filming,
 ): Promise<Filmed> {
   const { device, appId } = ctx;
   const c = ctx.case;
@@ -292,7 +362,7 @@ async function windowRun(
   state: FlowState,
   values: RunValues,
   refused: Record<string, string>,
-  filming: { recording?: Recording },
+  filming: Filming,
 ): Promise<Filmed> {
   const { device, appId } = ctx;
   const c = ctx.case;
@@ -308,6 +378,11 @@ async function windowRun(
   // the probe's own calls to the app then fall inside the thread window, alike on both sides.
   const threads = declared(c, THREAD_METRICS);
   const threadsBefore = threads.length ? await device.threads(pid) : [];
+  const tapping = declares(c, INTERACTION_METRICS);
+  const trace = tapping ? await traceInput(device, pid, refused) : undefined;
+  filming.trace = trace;
+  const inputs: Input[] = [];
+  if (tapping) state.inputs = inputs;
   const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
   // A counter's snapshot is taken somewhere inside its adb call: time it at the call's midpoint.
   const resetAt = Date.now();
@@ -320,12 +395,26 @@ async function windowRun(
   if (c.idle) await sleep(ms(c.idle));
   else await runSteps(c.run ?? [], state);
   const end = Date.now();
+  state.inputs = undefined;
   await ctx.profile?.stop(state);
   const cpu = (await device.cpuMs(pid)) - cpuBefore;
   // Frame counters keep counting: read them at the window's end, before the padding, drain and memory.
   const readAt = Date.now();
   const frames = await device.frames?.read(appId);
   const framesTo = (readAt + Date.now()) / 2;
+  const traced = await trace?.stop();
+  filming.trace = undefined;
+  const timed = traced
+    ? tapMetrics(
+        () =>
+          responses(
+            tapDowns(traced.downs, inputs, end + ctx.offset + traced.realtime, (t) => t + ctx.offset + traced.realtime),
+            traced.frames,
+          ),
+        values,
+        refused,
+      )
+    : undefined;
   const span = { from: start + ctx.offset, to: end + ctx.offset };
   const probed = probe?.ok ? await probeCall(() => ctx.probe?.read(span), refused) : undefined;
   if (threads.length)
@@ -365,7 +454,34 @@ async function windowRun(
     launched: (state.launched?.t0 ?? 0) + ctx.offset,
     pid,
   });
-  return { recording, action: start, probe: probed?.value?.detail };
+  let taps: Tap[] | undefined;
+  if (tapping && !device.traceInput) {
+    const touches = ofProcess(ctx.tap.events, pid).flatMap((e) =>
+      e.kind === 'touch' && e.t >= start + ctx.offset ? [e.t - ctx.offset] : [],
+    );
+    try {
+      taps = touchDowns(
+        touches.toSorted((a, b) => a - b),
+        inputs,
+        end,
+      );
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
+    }
+  }
+  return { recording, action: start, probe: probed?.value?.detail, taps, responses: timed };
+}
+
+/** Starts the device's input trace, if it has one; a platform that cannot trace refuses the tap metrics. */
+async function traceInput(device: Device, pid: number, refused: Record<string, string>) {
+  try {
+    return await device.traceInput?.(pid);
+  } catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
+    return undefined;
+  }
 }
 
 /** A probe call; an app that cannot answer refuses the probe metrics, it does not fail the run. */
@@ -395,7 +511,7 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
   };
   const launchCase = caseKind(ctx.case) === 'launch';
   // A run that fails mid-recording still stops its recorder: the next run must not be measured beside it.
-  const filming: { recording?: Recording } = {};
+  const filming: Filming = {};
   let outcome: Filmed;
   try {
     outcome = launchCase
@@ -403,6 +519,7 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
       : await windowRun(ctx, state, values, refused, filming);
   } catch (error) {
     await ctx.profile?.abort();
+    await filming.trace?.stop().catch(() => undefined);
     if (filming.recording)
       await filming.recording.stop().catch((stopError: unknown) => {
         throw new RecorderStuck(
@@ -411,7 +528,9 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
       });
     throw error;
   }
-  const { recording, action, probe } = outcome;
-  const video = recording ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action) : undefined;
-  return { values, refused, video, probe };
+  const { recording, action, probe, taps, responses: traced } = outcome;
+  const shot = recording
+    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps)
+    : undefined;
+  return { values, refused, video: shot?.video, probe, taps: traced ?? shot?.taps };
 }

@@ -13,5 +13,13 @@ export default {
       primary: 'frames.janky',
       metrics: ['frames.p90', 'cpu.time'],
     },
+    // 20 taps on the box at the top, each given time to settle before the next.
+    tap: {
+      setup: ['launch', { wait: 'mark:home' }],
+      run: [{ repeat: [{ tap: [0.5, 0.12] }, { sleep: '1s' }], times: 20 }],
+      primary: 'interaction.p50',
+      metrics: ['interaction.p95', 'interaction.n', 'interaction.settle', 'cpu.time'],
+      runs: 1,
+    },
   },
 };
