@@ -11,6 +11,11 @@ export type Launched = {
   pid: number;
   /** The platform's own time to first frame, when it gives one. */
   ttid?: number;
+  /** Android: the process start on the device's boot clock (ms), verified to be this launch's; else why not. */
+  bootStart?: number;
+  startRefusal?: string;
+  /** iOS: where `launch.visual` counts from, host clock: the process start. */
+  origin?: number;
 };
 
 /** The ART state every block starts in (Android): an AOT compiler filter, or `none` to leave it alone. */
@@ -44,10 +49,13 @@ export interface LogTap {
 }
 
 export interface Recording {
-  /** Host clock of the video's first frame, when the platform says it (simctl does; screenrecord does not). */
+  /**
+   * Host clock of the video's first frame, when the platform says it: simctl when it starts, screenrecord (Android
+   * 14+) in the file's own frame clock, so on Android only once `stop()` returned.
+   */
   readonly startedAt?: number;
-  /** Host clock when the recorder started, when there is no exact one: its first frame comes up to ~0.3 s later. */
-  readonly startedNear?: number;
+  /** Android, once stopped: host clock minus the device's boot clock, from the same frame-clock sample. */
+  readonly bootToHost?: number;
   /** Stops recording and returns the local path of the video. */
   stop(): Promise<string>;
 }

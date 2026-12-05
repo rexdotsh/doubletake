@@ -5,6 +5,7 @@ import type { Element } from './axe.ts';
 import { type Device, type Point, type Recording, Refusal, isPoint, logTap } from './device.ts';
 import { parseSdkLine } from './events.ts';
 import { maestroCommands, maestroInline } from './maestro.ts';
+import { frameClock } from './mp4.ts';
 import { INPUT_TRACE_CONFIG, parseInputTrace } from './perfetto.ts';
 import { run, sleep, stop, stream } from './sh.ts';
 import { parseTaskStats } from './threads.ts';
@@ -147,6 +148,43 @@ async function consoleListener(serial: string): Promise<number | undefined> {
   return pids.size === 1 ? Number([...pids][0]) : undefined;
 }
 
+/**
+ * A process's start in clock ticks after boot, from `/proc/<pid>/stat` (field 22, counted after the name's last
+ * `)`); undefined when the line is not that process's.
+ */
+export function startTicks(stat: string, pid: number): number | undefined {
+  const close = stat.lastIndexOf(')');
+  if (close < 0 || Number(stat.slice(0, stat.indexOf(' '))) !== pid) return undefined;
+  const ticks = Number(stat.slice(close + 2).split(' ')[19]);
+  return Number.isInteger(ticks) ? ticks : undefined;
+}
+
+/**
+ * The launched process's start on the boot clock (ms), only when it can be this launch's: it started inside the
+ * launch command's window (boot clock before and after `am start -W`, 10 ms ticks either side), and the package has
+ * exactly one process, the default one, so the activity drew in it. Otherwise why not.
+ */
+export function verifiedStart(launch: {
+  pkg: string;
+  ticks: number | undefined;
+  hz: number;
+  window: { from: number | undefined; to: number | undefined };
+  processes: readonly string[];
+}): { bootStart: number } | { startRefusal: string } {
+  const { pkg, ticks, hz, window, processes } = launch;
+  if (processes.length !== 1 || processes[0] !== pkg)
+    return { startRefusal: `the package ran ${processes.length} processes (${processes.join(', ')}), not just ${pkg}` };
+  if (ticks === undefined || !hz || window.from === undefined || window.to === undefined)
+    return { startRefusal: 'no process start or launch window was read' };
+  const start = (ticks * 1000) / hz;
+  const tick = 1000 / hz;
+  if (start < window.from - tick || start > window.to + tick)
+    return {
+      startRefusal: `the process started ${Math.round(start - window.from)} ms from the launch command, outside its ${Math.round(window.to - window.from)} ms window (a process from before the launch)`,
+    };
+  return { bootStart: start };
+}
+
 /** "0:01.23" (toybox ps TIME+) to ms. */
 function timePlus(text: string): number {
   const parts = text.trim().split(':').map(Number);
@@ -236,7 +274,8 @@ function device(
     },
     async launch(pkg) {
       const before = Date.now();
-      const out = await shell(`am start -W -n ${await component(pkg)}`);
+      // The boot clock (/proc/uptime) on both sides of the launch command: the window its process must start in.
+      const out = await shell(`cat /proc/uptime; am start -W -n ${await component(pkg)}; cat /proc/uptime`);
       const { totalTime } = parseAmStart(out);
       const pid = Number((await shell(`pidof ${pkg} || true`)).trim().split(/\s+/)[0]);
       if (!pid) throw new Error(`${pkg} is not running after am start: ${out.trim()}`);
@@ -247,10 +286,22 @@ function device(
       ).trim();
       const t = Number(/^\s*(\d+\.\d+)/.exec(startLine)?.[1]);
       const offset = await clockOffset(shell);
+      const [hz = '', stat = '', ...names] = (
+        await shell(`getconf CLK_TCK; cat /proc/${pid}/stat 2>/dev/null || echo; ps -A -o NAME=`)
+      ).split('\n');
+      const uptimes = [...out.matchAll(/^\s*(\d+\.\d+)\s+\d+\.\d+\s*$/gm)].map((m) => Number(m[1]) * 1000);
+      const start = verifiedStart({
+        pkg,
+        ticks: startTicks(stat, pid),
+        hz: Number(hz),
+        window: { from: uptimes[0], to: uptimes.at(-1) },
+        processes: names.map((n) => n.trim()).filter((n) => n === pkg || n.startsWith(`${pkg}:`)),
+      });
       return {
         t0: Number.isFinite(t) && t * 1000 >= before + offset - 5000 ? t * 1000 - offset : before,
         pid,
         ttid: totalTime,
+        ...start,
       };
     },
     async compile(pkg, mode) {
@@ -305,12 +356,17 @@ function device(
       const exited = new Promise<void>((resolve) => child.once('close', () => resolve()));
       const timer = setTimeout(() => first.resolve(''), 2000);
       const pid = await first.promise;
-      const startedNear = Date.now();
       clearTimeout(timer);
       if (!/^\d+$/.test(pid)) throw new Error('screenrecord did not start');
       await sleep(500);
+      const clock: { startedAt?: number; bootToHost?: number } = {};
       return {
-        startedNear,
+        get startedAt() {
+          return clock.startedAt;
+        },
+        get bootToHost() {
+          return clock.bootToHost;
+        },
         async stop() {
           await shell(`kill -INT ${pid} 2>/dev/null || true`);
           const done = await Promise.race([exited.then(() => true), sleep(15_000).then(() => false)]);
@@ -320,6 +376,12 @@ function device(
           }
           await adb('pull', remote, path);
           await shell(`rm -f ${remote}`);
+          const sample = frameClock(await readFile(path));
+          if (sample) {
+            const offset = await clockOffset(shell);
+            clock.startedAt = sample.first - offset;
+            clock.bootToHost = sample.realMinusBoot - offset;
+          }
           return path;
         },
       };

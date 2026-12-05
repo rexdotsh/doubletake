@@ -165,7 +165,8 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
       const out = await simctl('launch', udid, appId);
       const pid = Number(/:\s*(\d+)/.exec(out)?.[1]);
       if (!pid) throw new Error(`simctl launch printed no pid: ${out}`);
-      return { t0: await processStart(pid), pid };
+      const t0 = await processStart(pid);
+      return { t0, pid, origin: t0 };
     },
     cpuMs: async (pid) =>
       psTime(

@@ -1,6 +1,6 @@
 import type { Bench, Case } from './bench.ts';
 import { caseKind, ms } from './bench.ts';
-import type { Device, LogTap, Recording } from './device.ts';
+import type { Device, Launched, LogTap, Recording } from './device.ts';
 import { Refusal } from './device.ts';
 import { countersIn, marksIn, ofProcess } from './events.ts';
 import { type FlowState, launch, runSteps } from './flow.ts';
@@ -44,6 +44,8 @@ type Filmed = {
   window: { from: number; to: number };
   threads?: { from: number; to: number };
   clock?: number;
+  /** A cold launch: where its `launch.visual` counts from. */
+  launched?: Launched;
   probe?: ProbeDetail;
   taps?: Tap[];
   responses?: TimedResponse[];
@@ -202,6 +204,7 @@ async function analyseVideo(
   c: Case,
   action: number,
   taps?: Tap[],
+  launched?: Launched,
 ): Promise<Pick<RunResult, 'video' | 'taps'>> {
   const launchCase = caseKind(c) === 'launch';
   // The recorder writes a frame only on a change: the screen stays as its last frame until the recording stops.
@@ -239,24 +242,20 @@ async function analyseVideo(
       refuse(refused, TRANSITION_METRICS, `${error.validator}: ${error.message}`);
     }
   }
-  if (recording.startedAt === undefined) {
-    // No exact clock for the video's first frame (Android's screenrecord): time from the first change, once the
-    // recorder's approximate start shows that change is the launch's (clockless).
-    const launchAt = recording.startedNear === undefined ? undefined : action - recording.startedNear;
-    const { first, visual, refusal } = clockless(frames, bench.ignore, launchCase, launchAt);
-    if (launchCase && visual !== undefined) values['launch.visual'] = visual;
-    if (launchCase && refusal) refused['launch.visual'] = refusal;
+  const { startedAt, bootToHost } = recording;
+  if (!launchCase) {
+    const first = startedAt === undefined ? firstChange(frames, bench.ignore) : Math.max(0, action - startedAt) / 1000;
     return { video: { file, first, seconds, events }, taps: timed };
   }
-  const at = Math.max(0, action - recording.startedAt);
-  try {
-    const visual = visualTimes(frames, bench.ignore, 1000, at);
-    if (launchCase) values['launch.visual'] = visual.complete - at;
-  } catch (error) {
-    if (!(error instanceof Refusal)) throw error;
-    if (launchCase) refused['launch.visual'] = `${error.validator}: ${error.message}`;
-  }
-  return { video: { file, first: at / 1000, seconds, events }, taps: timed };
+  // iOS: the process start (host clock). Android: the kernel's process start, verified to be this launch's, put on
+  // the host clock through the recording's own boot-clock sample; never anything else.
+  const origin =
+    launched?.origin ??
+    (launched?.bootStart === undefined || bootToHost === undefined ? undefined : launched.bootStart + bootToHost);
+  const got = launchVisual(frames, bench.ignore ?? [], startedAt, origin, launched?.startRefusal);
+  if (got.visual !== undefined) values['launch.visual'] = got.visual;
+  if (got.refusal) refused['launch.visual'] = got.refusal;
+  return { video: { file, first: got.first, seconds, events }, taps: timed };
 }
 
 /** Tap metrics from a recording with a clock: each touch-down (host clock) against the frames' own times. */
@@ -296,39 +295,50 @@ function tapMetrics(measure: () => Response[], values: RunValues, refused: Recor
   }
 }
 
-/** How much earlier than the recorder's start says a launch's first change may show: its encoder start-up. */
-const RECORDER_SLACK_MS = 300;
-
-/**
- * `launch.visual` from a clip without an exact start clock: from the first change (the launch's first visible
- * response) to the frame after which the screen settles. `launchAt` (ms into the clip, from the recorder's
- * approximate start) is where the launch was issued: a change more than the recorder's start-up before it is
- * something else (an animated launcher, a widget), and the metric is refused rather than timed from it.
- * `first` is where the clip's action starts, in seconds.
- */
-export function clockless(
-  frames: readonly Uint8Array[],
-  ignore: readonly Region[] = [],
-  launchCase = true,
-  launchAt?: number,
-): { first: number; visual?: number; refusal?: string } {
+/** Seconds into a clip without a start clock where its action starts: its first change. */
+function firstChange(frames: readonly Uint8Array[], ignore: readonly Region[] = []): number {
   try {
-    const visual = visualTimes(frames, ignore, launchCase ? 1000 : 0);
-    if (!launchCase) return { first: visual.first / 1000 };
-    if (launchAt === undefined)
-      return {
-        first: visual.first / 1000,
-        refusal: 'NoVideoClock: this recorder gives no start time to align the launch with',
-      };
-    if (visual.first < launchAt - RECORDER_SLACK_MS)
-      return {
-        first: visual.first / 1000,
-        refusal: `ChangeBeforeLaunch: the screen changed ${Math.round(visual.first)} ms into the recording, before the launch at ~${Math.round(launchAt)} ms`,
-      };
-    return { first: visual.first / 1000, visual: visual.complete - visual.first };
+    return visualTimes(frames, ignore, 0).first / 1000;
   } catch (error) {
     if (!(error instanceof Refusal)) throw error;
-    return { first: 0, refusal: `${error.validator}: ${error.message}` };
+    return 0;
+  }
+}
+
+/**
+ * `launch.visual`: from the launch's origin (host clock: the process start, on both platforms) to the
+ * frame after which the screen settles, on the clip's own clock (`startedAt`, its first frame). Without either
+ * clock, or with a clip that began after the origin, it is refused, never estimated from the first change.
+ * `first` is where the clip's action starts, in seconds.
+ */
+export function launchVisual(
+  frames: readonly Uint8Array[],
+  ignore: readonly Region[],
+  startedAt: number | undefined,
+  origin: number | undefined,
+  why?: string,
+): { first: number; visual?: number; refusal?: string } {
+  if (startedAt === undefined)
+    return {
+      first: firstChange(frames, ignore),
+      refusal: 'NoVideoClock: the recorder wrote no frame clock (screenrecord writes one from Android 14)',
+    };
+  if (origin === undefined)
+    return {
+      first: 0,
+      refusal: `NoLaunchOrigin: no verified process start for this launch on the recording's clock${why ? ` (${why})` : ''}`,
+    };
+  const at = origin - startedAt;
+  if (at < 0)
+    return {
+      first: 0,
+      refusal: `ClipAfterLaunch: the recording's first frame came ${Math.round(-at)} ms after the launch`,
+    };
+  try {
+    return { first: at / 1000, visual: visualTimes(frames, ignore, 1000, at).complete - at };
+  } catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    return { first: at / 1000, refusal: `${error.validator}: ${error.message}` };
   }
 }
 
@@ -382,6 +392,7 @@ async function launchRun(
   return {
     recording,
     action: launched.t0,
+    launched,
     window: { from: launched.t0, to: end - ctx.offset },
     threads: threads.length ? { from: launched.t0, to: threadsTo } : undefined,
   };
@@ -573,9 +584,9 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
       });
     throw error;
   }
-  const { recording, action, probe, taps, responses: traced, window, threads, clock } = outcome;
+  const { recording, action, launched, probe, taps, responses: traced, window, threads, clock } = outcome;
   const shot = recording
-    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps)
+    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps, launched)
     : undefined;
   return {
     values,
