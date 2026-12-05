@@ -51,6 +51,7 @@ export const TOOLS: Tool[] = [
       base: 'the before build',
       head: 'the after build',
       case: 'only this case',
+      quick: "true: only the bench file's first case (unless case is given)",
       pairs: 'auto or a number',
       runs: 'measured runs per block',
       labels: 'base,head names',
