@@ -6,7 +6,14 @@ import { run, sleep } from './sh.ts';
 
 type Proc = { pid: number; ppid: number; cpuMs: number; command: string; ageMs: number };
 /** One process in a snapshot: when it started (host clock, to `ps`'s second), its CPU so far, its program. */
-type Seen = { start: number; cpu: number; name: string };
+type Seen = { start: number; cpu: number; name: string; background?: boolean };
+
+/**
+ * DOUBLETAKE_IGNORE_BACKGROUND=1 on macOS: processes at background QoS (priority 4, e.g. builds under `taskpolicy -b`)
+ * don't count as other work; the scheduler keeps them off the cores the app under test runs on. Validate with A/A runs.
+ */
+export const ignoringBackground = () =>
+  process.platform === 'darwin' && process.env.DOUBLETAKE_IGNORE_BACKGROUND === '1';
 /** CPU per process, by pid; a pid whose start moved is another process (a reused pid). */
 export type CpuSnapshot = { at: number; procs: Map<number, Seen> };
 
@@ -55,20 +62,26 @@ export function others(
 
 export async function snapshot(isDevice: (command: string, pid: number) => boolean): Promise<CpuSnapshot> {
   // `comm` (the executable's path, last so it may hold spaces) names a program; `command` adds its arguments.
-  const background = process.env.DOUBLETAKE_IGNORE_BACKGROUND === '1';
-  const [all, comm, pri] = await Promise.all([
-    run('ps', ['-Ao', 'pid=,ppid=,etime=,time=,command=']),
+  const background = ignoringBackground();
+  const [raw, comm] = await Promise.all([
+    run('ps', ['-Ao', background ? 'pid=,ppid=,etime=,time=,pri=,command=' : 'pid=,ppid=,etime=,time=,command=']),
     run('ps', ['-Ao', 'pid=,comm=']),
-    background ? run('ps', ['-Ao', 'pid=,pri=']) : Promise.resolve({ stdout: '' }),
   ]);
-  // DOUBLETAKE_IGNORE_BACKGROUND=1: processes at macOS's background QoS (priority 4, e.g. `taskpolicy -b` builds)
-  // aren't counted: the scheduler keeps them off the cores the app under test runs on. Validate with A/A runs.
-  const backgroundPids = new Set(
-    pri.stdout.split('\n').flatMap((line) => {
-      const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
-      return match && Number(match[2]) <= 4 ? [Number(match[1])] : [];
-    }),
-  );
+  // The priority comes from the same row as the CPU time, so a reused pid can't take another process's.
+  const low = new Set<number>();
+  const all = background
+    ? {
+        stdout: raw.stdout
+          .split('\n')
+          .map((line) => {
+            const match = /^(\s*(\d+)\s+\d+\s+\S+\s+\S+)\s+(\d+)\s+(.*)$/.exec(line);
+            if (!match) return line;
+            if (Number(match[3]) <= 4) low.add(Number(match[2]));
+            return `${match[1]} ${match[4]}`;
+          })
+          .join('\n'),
+      }
+    : raw;
   const exe = new Map(
     comm.stdout.split('\n').flatMap((line) => {
       const match = /^\s*(\d+)\s+(.*)$/.exec(line);
@@ -76,13 +89,18 @@ export async function snapshot(isDevice: (command: string, pid: number) => boole
     }),
   );
   const at = Date.now();
-  const mine = others(parsePs(all.stdout), process.pid, isDevice).filter((p) => !backgroundPids.has(p.pid));
+  const mine = others(parsePs(all.stdout), process.pid, isDevice);
   return {
     at,
     procs: new Map(
       mine.map((p) => [
         p.pid,
-        { start: at - p.ageMs, cpu: p.cpuMs, name: programOf(exe.get(p.pid) ?? p.command.split(' ')[0] ?? '') },
+        {
+          start: at - p.ageMs,
+          cpu: p.cpuMs,
+          name: programOf(exe.get(p.pid) ?? p.command.split(' ')[0] ?? ''),
+          ...(low.has(p.pid) && { background: true }),
+        },
       ]),
     ),
   };
@@ -111,7 +129,8 @@ function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number][] {
 
 /** Cores the other processes used between two snapshots (see `used`). */
 export function coresBetween(a: CpuSnapshot, b: CpuSnapshot): number {
-  const ms = used(a, b).reduce((sum, [, cpu]) => sum + cpu, 0);
+  // A background process's delta isn't counted; its baseline stays, so one promoted out of background counts its delta.
+  const ms = used(a, b).reduce((sum, [now, cpu]) => sum + (now.background ? 0 : cpu), 0);
   return ms / Math.max(1, b.at - a.at);
 }
 
@@ -131,7 +150,7 @@ export const programOf = (path: string) => path.split('/').pop() ?? '';
 
 /** CPU ms per program between two snapshots, added into `into`. */
 export function addByProgram(a: CpuSnapshot, b: CpuSnapshot, into: Map<string, number>): void {
-  for (const [proc, ms] of used(a, b)) if (ms) into.set(proc.name, (into.get(proc.name) ?? 0) + ms);
+  for (const [proc, ms] of used(a, b)) if (ms && !proc.background) into.set(proc.name, (into.get(proc.name) ?? 0) + ms);
 }
 
 export function watchOthers(isDevice: (command: string, pid: number) => boolean): { stop(): Promise<Others> } {
