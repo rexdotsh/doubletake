@@ -38,13 +38,22 @@ export async function decodeTimed(file: string): Promise<{ frames: Uint8Array[];
   return { frames, times };
 }
 
+/**
+ * ffmpeg's arguments to decode a recording to small gray frames on stdout. `+igndts`: the simulator's recorder
+ * writes B-frames with timestamps ffmpeg comes to judge faulty, and it then times frames by their decode order
+ * (about a second early, from mid-recording on); ignoring the DTS keeps every frame at its own presentation time.
+ */
+export function ffmpegArgs(file: string, level: 'error' | 'info', filter: readonly string[]): string[] {
+  return ['-hide_banner', '-v', level, '-fflags', '+igndts', '-i', file, ...filter, '-f', 'rawvideo', '-'];
+}
+
 function decode(
   file: string,
   level: 'error' | 'info',
   filter: readonly string[],
 ): Promise<{ frames: Uint8Array[]; stderr: string }> {
   return new Promise((resolve, reject) => {
-    const args = ['-hide_banner', '-v', level, '-i', file, ...filter, '-f', 'rawvideo', '-'];
+    const args = ffmpegArgs(file, level, filter);
     const child = spawn(ffmpegPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
     let stderr = '';

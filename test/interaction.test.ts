@@ -13,6 +13,7 @@ import {
   touchDowns,
 } from '../src/interaction.ts';
 import { parseInputTrace } from '../src/perfetto.ts';
+import { ffmpegArgs } from '../src/visual.ts';
 
 const at = (...shown: number[]): Change[] => shown.map((t) => ({ begun: t, shown: t }));
 const none = () => Promise.resolve();
@@ -319,4 +320,19 @@ test('a timed window records each tap with when its command began and returned',
     { start: 1, done: 2 },
     { start: 1, done: 2 },
   ]);
+});
+
+test('frames are decoded at their presentation time, never their decode order (ffmpeg ignores the DTS)', () => {
+  const args = ffmpegArgs('v.mp4', 'info', ['-vf', 'showinfo']);
+  expect(args.indexOf('+igndts')).toBeGreaterThan(-1);
+  expect(args.indexOf('+igndts')).toBeLessThan(args.indexOf('-i'));
+});
+
+test("a recording's open, timed at its frames' presentation times, answers at once", () => {
+  // From a production app's card-detail round trip (iOS release build, iPhone 17 simulator), as decoded with the
+  // DTS ignored: an open tapped 17 577 ms into the video, the next action 2 683 ms later. Decoded by DTS (1 087 ms
+  // before each frame's PTS in that recording), the same open read 1 659 ms.
+  const tap = { at: 17_577, until: 17_577 + 2683 };
+  const pts = [17_615, 17_632, 17_648, 17_682, 17_735, 17_878, 17_895, 17_905, 18_048, 18_732, 18_747];
+  expect(responses([tap], at(...pts))).toEqual([{ first: 38, settle: 471 }]);
 });

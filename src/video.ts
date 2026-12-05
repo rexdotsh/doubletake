@@ -49,8 +49,13 @@ export async function sideBySide(left: Clip, right: Clip, out: string): Promise<
     '-y',
     '-loglevel',
     'error',
+    // As in decoding: each frame at its presentation time, so trims line up with the measured `start`.
+    '-fflags',
+    '+igndts',
     '-i',
     left.file,
+    '-fflags',
+    '+igndts',
     '-i',
     right.file,
     '-filter_complex',
