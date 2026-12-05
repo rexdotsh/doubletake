@@ -2,7 +2,11 @@
 export default {
   app: { ios: 'dev.doubletake.native' },
   cases: {
-    'cold start': { launch: { until: 'mark:home' }, primary: 'launch.ttfd', metrics: ['cpu.time', 'memory.peak'] },
+    'cold start': {
+      launch: { until: 'mark:home' },
+      primary: 'launch.ttfd',
+      metrics: ['cpu.time', 'cpu.ui', 'memory.peak'],
+    },
     // 20 taps on the button at the top, each given time to settle before the next.
     tap: {
       setup: ['launch', { wait: 'mark:home' }],

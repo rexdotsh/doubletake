@@ -321,6 +321,20 @@ test('the profile diff calls only consistent, large enough changes', () => {
   expect(diffProfiles(pairs.slice(0, 4)).functions.every((r) => !r.self.call && !r.total.call)).toBe(true);
 });
 
+function heavyProfile(hot: number): Profile {
+  const b = builder('native', 'sample');
+  const main = b.frame({ name: 'main', module: 'app' });
+  for (let i = 0; i < 30; i++) b.add('main', [main, b.frame({ name: `heavy${i}`, module: 'lib' })], 100 + i);
+  b.add('main', [main, b.frame({ name: 'busy', module: 'app' })], hot);
+  return b.done();
+}
+
+test('a small function that moved is diffed even below the 25 heaviest', () => {
+  const profile = heavyProfile;
+  const pairs = Array.from({ length: 8 }, (_, i): [Profile, Profile] => [profile(1 + (i % 2)), profile(60 + (i % 3))]);
+  expect(get(diffProfiles(pairs).functions, (r) => r.name === 'busy').self.call).toBe('slower');
+});
+
 test("a native side's total list leaves out thread entries and kernel frames", () => {
   const b = builder('native', 'simpleperf');
   const start = b.frame({ name: '__start_thread', module: 'libc.so' });

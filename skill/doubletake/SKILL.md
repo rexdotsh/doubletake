@@ -59,6 +59,10 @@ Give a launch case `timeline: true`. The platform's lines (`rn.start`, `js.load`
 
 `doubletake open latest` writes one Perfetto trace of an experiment (`timeline.pftrace`, open at ui.perfetto.dev): blocks, runs with every value, marks, phases, taps and per-run CPU; on Android, the runs' own input and frame traces appended on the same clock.
 
+## Why did it move?
+
+`doubletake why <exp>` ranks what moved with each primary (host load, phases, the dominant thread, profile functions, renders and requests, other movers), each with its source record, then runnable next commands. A bench profiles every case whose primary moved (`--why off` to skip). Report its lines as co-movers with their numbers, never as proven causes.
+
 ## Limits
 
 Simulators and emulators run on the Mac: compare builds, never quote absolute times as a phone's. No UI frame metrics on iOS yet (Instruments). Cold starts are process-cold, not disk-cold.

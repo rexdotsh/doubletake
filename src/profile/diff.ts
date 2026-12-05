@@ -61,6 +61,8 @@ function change(base: number[], head: number[]): Change {
   };
 }
 
+const sum = (xs: number[]) => xs.reduce((t, x) => t + x, 0);
+
 function rows(pairs: [Costs, Costs][], pick: (c: Costs) => Cost[]): DiffRow[] {
   const keys = new Map<string, { cost: Cost; weight: number }>();
   for (const [b, h] of pairs)
@@ -73,9 +75,14 @@ function rows(pairs: [Costs, Costs][], pick: (c: Costs) => Cost[]): DiffRow[] {
     new Map(pick(h).map((c) => [c.key, c])),
   ]);
   const side = (i: 0 | 1, key: string, what: 'self' | 'total') => lookup.map((l) => l[i]?.get(key)?.[what] ?? 0);
-  return [...keys.values()]
+  const moved = (key: string) =>
+    Math.max(...(['self', 'total'] as const).map((w) => Math.abs(sum(side(1, key, w)) - sum(side(0, key, w)))));
+  // The heaviest rows, and the ones that moved most, which a heavy shared stack (dyld, the run loop) would hide.
+  const all = [...keys.values()];
+  const heavy = all.toSorted((a, b) => b.weight - a.weight).slice(0, TOP);
+  const movers = all.toSorted((a, b) => moved(b.cost.key) - moved(a.cost.key)).slice(0, TOP);
+  return [...new Set([...heavy, ...movers])]
     .toSorted((a, b) => b.weight - a.weight)
-    .slice(0, TOP)
     .map(({ cost }) => {
       const row: DiffRow = {
         key: cost.key,

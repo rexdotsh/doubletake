@@ -3,9 +3,9 @@ export default {
   app: { android: 'dev.doubletake.compose' },
   cases: {
     'cold start': {
-      launch: { until: 'mark:home' },
+      launch: { until: 'mark:home', timeline: true },
       primary: 'launch.ttfd',
-      metrics: ['launch.ttid', 'cpu.time', 'memory.peak'],
+      metrics: ['launch.ttid', 'cpu.time', 'cpu.ui', 'memory.peak'],
     },
     scroll: {
       setup: ['launch', { wait: 'mark:home' }],

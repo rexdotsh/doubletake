@@ -59,6 +59,7 @@ export const TOOLS: Tool[] = [
       compile: 'Android ART state per block: speed-profile (default), verify, speed or none',
       profile: 'true: profiled pairs after the timed ones (native and, where it can, JS)',
       'profile-pairs': 'profiled pairs per case (default 6)',
+      why: 'auto (default): profile the cases whose primary moved; off: only with profile',
     },
   },
   {
@@ -101,6 +102,13 @@ export const TOOLS: Tool[] = [
     name: 'timeline',
     description:
       "An experiment's launch timelines: each launch's marks, the median waterfall per side, each phase's A/B, and an SVG per case.",
+    positional: 'experiment',
+    flags: { case: 'only this case', format: 'text or json' },
+  },
+  {
+    name: 'why',
+    description:
+      "What moved with each case's primary (phases, threads, profile functions, renders, requests, frames, host load), ranked, with the record behind each, and the commands to run next.",
     positional: 'experiment',
     flags: { case: 'only this case', format: 'text or json' },
   },

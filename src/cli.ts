@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { cpus, totalmem } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -22,6 +22,7 @@ import { CLAIM_ENV, detach, jobId, progress } from './jobs.ts';
 import { openExperiment } from './open.ts';
 import { query } from './query.ts';
 import { readLaunches, timelineSvg, timelineText, timelines } from './timeline-report.ts';
+import { isBlockLoad, whyOf, whyText } from './why.ts';
 
 const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps on simulators and emulators
 
@@ -36,6 +37,8 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   doubletake open [exp|latest] [--out file]           one Perfetto trace of the experiment (ui.perfetto.dev)
   doubletake timeline [exp|latest] [--case name] [--format text|json] [--out dir]
                                                       launch timelines: marks per launch, median waterfalls, SVGs
+  doubletake why [exp|latest] [--case name] [--format text|json]
+                                                      what moved with each primary, ranked, and what to run next
   doubletake bundle <js> <map> [<base js> <base map>] what a Metro bundle ships, by package; with a base, the change
   doubletake status                                   what this machine can measure
   doubletake mcp                                      an MCP server (stdio) with the same commands as tools
@@ -56,6 +59,8 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
                           sample on iOS) and JS (Hermes, with --metro or the bench's profile hook); a check
                           profiles head once; with --pairs 0, profiles only
   --profile-pairs <n>     profiled pairs per case (default 6)
+  --why auto|off          auto (default): a case whose primary decided a direction gets profiled pairs after its
+                          pairs, as --profile gives every case; off: none unless --profile
   --metro <url>           Metro for JS profiles of a dev build (e.g. http://localhost:8081)
   --base-map, --head-map <file>          the JS source map (default: <build>.map beside the build)
   --base-mapping, --head-mapping <file>  the R8 mapping (default: <build>.mapping.txt beside the build)
@@ -92,6 +97,7 @@ type Flags = {
   'fail-on-regression'?: boolean;
   profile?: boolean;
   'profile-pairs'?: string;
+  why?: string;
   metro?: string;
   'base-map'?: string;
   'head-map'?: string;
@@ -128,6 +134,7 @@ const OPTIONS = {
   'fail-on-regression': { type: 'boolean' },
   profile: { type: 'boolean' },
   'profile-pairs': { type: 'string' },
+  why: { type: 'string' },
   metro: { type: 'string' },
   'base-map': { type: 'string' },
   'head-map': { type: 'string' },
@@ -238,7 +245,7 @@ async function remote(command: 'bench' | 'check', file: string, ssh: string, fla
       .map((s) => basename((s ?? '').replace(/^host:/, '')).replace(/\.(app|apk)\/?$/, ''))
       .join(',');
   const passthrough = (
-    ['pairs', 'runs', 'warmup', 'device', 'video', 'queue', 'compile', 'profile-pairs', 'metro'] as const
+    ['pairs', 'runs', 'warmup', 'device', 'video', 'queue', 'compile', 'profile-pairs', 'why', 'metro'] as const
   ).flatMap((k) => {
     const v = flags[k];
     return v ? [`--${k}`, v] : [];
@@ -366,13 +373,11 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
   };
   log(`doubletake ${id}: ${device.name} (${device.os}), ${cases.length} case(s), results in ${dir}`);
   const queue = { budgetMs: flags.queue ? ms(flags.queue) : 30 * 60_000, waitedMs: 0 };
-  const profile = flags.profile
-    ? {
-        pairs: int(flags['profile-pairs'], 'profile-pairs') ?? 6,
-        metro: flags.metro,
-        symbols,
-      }
-    : undefined;
+  if (flags.why !== undefined && flags.why !== 'auto' && flags.why !== 'off')
+    throw new Error(`--why is auto or off, not ${flags.why}`);
+  const settings = { pairs: int(flags['profile-pairs'], 'profile-pairs') ?? 6, metro: flags.metro, symbols };
+  const profile = flags.profile ? settings : undefined;
+  const autoProfile = command === 'bench' && !flags.profile && flags.why !== 'off' ? settings : undefined;
   const common = {
     device,
     bench: loaded,
@@ -390,7 +395,7 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     throw new Error(`--video ${flags.video}: no such case (${cases.join(', ')})`);
   const done =
     command === 'bench'
-      ? await runBench({ ...common, base, pairs, warmup, video: flags.video })
+      ? await runBench({ ...common, base, pairs, warmup, video: flags.video, autoProfile })
       : await runCheck(common);
   out(flags.json ? JSON.stringify(done, null, 2) : summary(done));
   if (done.checks.some((c) => c.refused[loaded.cases[c.case]?.primary ?? '']) || done.refused_cases?.length)
@@ -492,6 +497,20 @@ async function openTrace(ref: string | undefined, flags: Flags): Promise<void> {
   out(`${file}: ${runs} runs${notes.map((n) => `, ${n}`).join('')} · open it at https://ui.perfetto.dev`);
 }
 
+async function why(ref: string | undefined, flags: Flags): Promise<void> {
+  const { dir, experiment } = await loadExperiment(ref ?? 'latest');
+  const text = await readFile(join(dir, 'blocks.ndjson'), 'utf8').catch(() => '');
+  const blocks = text
+    .split('\n')
+    .filter(Boolean)
+    .map((l): unknown => JSON.parse(l))
+    .filter(isBlockLoad);
+  const all = whyOf(experiment, blocks).filter((w) => !flags.case?.length || flags.case.includes(w.case));
+  if (!experiment.series.length && !experiment.refused_cases?.length)
+    throw new Error(`${experiment.id} has no compared case: why explains a bench`);
+  out(flags.format === 'json' ? JSON.stringify(all, null, 2) : whyText(experiment, all));
+}
+
 async function bundle(files: (string | undefined)[]): Promise<void> {
   const [headJs, headMap, baseJs, baseMap] = files;
   if (!headJs || !headMap || (baseJs && !baseMap))
@@ -543,6 +562,7 @@ async function main(): Promise<void> {
   if (command === 'look') return look(flags);
   if (command === 'query') return queryRuns(arg, flags);
   if (command === 'progress') return jobProgress(arg, flags);
+  if (command === 'why') return why(arg, flags);
   if (command === 'status') return status();
   if (command === 'mcp') return serve({ host: flags.host, init: flags['host-init'] });
   if (command === 'bundle') return bundle([arg, ...rest]);
