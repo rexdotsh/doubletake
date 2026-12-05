@@ -3,6 +3,7 @@ import { sleep, stop, stream } from './sh.ts';
 import type { SdkEvent } from './events.ts';
 import type { ThreadCpu } from './threads.ts';
 import type { InputTrace } from './perfetto.ts';
+import type { Element } from './axe.ts';
 
 export type Launched = {
   /** When the app process started, host clock (ms since the epoch). */
@@ -103,6 +104,8 @@ export interface Device {
   traceInput?(pid: number): Promise<{ stop(keep?: string): Promise<InputTrace> }>;
   /** Reads what input needs (the screen's geometry) at an untimed moment, right before a timed window. */
   prepareInput?(): Promise<void>;
+  /** What is on screen now: a PNG at `png`, and the accessibility tree's elements (points on iOS, pixels on Android). */
+  look(png: string): Promise<{ elements: Element[]; system?: boolean }>;
 }
 
 /** A measurement doubletake will not give, with the validator that refused it (exit 4). */

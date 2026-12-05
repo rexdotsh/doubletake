@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { cpus, totalmem } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import pkg from '../package.json' with { type: 'json' };
 import { type Bench, allSteps, loadBench, ms } from './bench.ts';
@@ -16,9 +16,11 @@ import type { Platform } from './metrics.ts';
 import { type Host, runRemote, sendArtifact } from './remote.ts';
 import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
-import { type Experiment, type Variant, experimentDir, loadExperiment, newId } from './store.ts';
+import { type Experiment, type Variant, experimentDir, home, loadExperiment, newId } from './store.ts';
 import { ffmpegPath } from './visual.ts';
+import { detach, progress } from './jobs.ts';
 import { openExperiment } from './open.ts';
+import { query } from './query.ts';
 import { readLaunches, timelineSvg, timelineText, timelines } from './timeline-report.ts';
 
 const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps on simulators and emulators
@@ -26,6 +28,11 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   doubletake bench <file> --base <app> --head <app>   paired runs of two builds, a verdict per case
   doubletake check <file> --head <app>                each case once: does it work, what does it read?
   doubletake report [exp|latest] [--format text|md|json] [--comment <pr> [--repo owner/name]]
+  doubletake look [--platform ios|android] [--device id] [--out file.png]
+                                                      what is on screen: a screenshot and the accessibility tree
+  doubletake query [exp|latest] [--case name] [--metric name]
+                                                      every run's values and refusals, as JSON
+  doubletake progress <exp>                           a --detach job: running, done or failed, its log, its result
   doubletake open [exp|latest] [--out file]           one Perfetto trace of the experiment (ui.perfetto.dev)
   doubletake timeline [exp|latest] [--case name] [--format text|json] [--out dir]
                                                       launch timelines: marks per launch, median waterfalls, SVGs
@@ -59,7 +66,8 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
                           verify (no AOT code), speed (all AOT), or none (left as installed)
   --queue <duration>      how long the whole bench may wait for a quiet host (default 30m), then exit 4
   --fail-on-regression    exit 6 when a primary is worse (CI)
-  --json                  print the experiment record
+  --json                  print the experiment record (look, query, progress: JSON too)
+  --detach                bench and check: start in the background, print the experiment id (see progress)
 
   exit codes: 0 done · 1 error · 4 a primary or a case was refused · 5 not every primary decided · 6 regression
 `;
@@ -90,6 +98,8 @@ type Flags = {
   'base-mapping'?: string;
   'head-mapping'?: string;
   json?: boolean;
+  detach?: boolean;
+  metric?: string;
   format?: string;
   comment?: string;
   repo?: string;
@@ -124,6 +134,8 @@ const OPTIONS = {
   'base-mapping': { type: 'string' },
   'head-mapping': { type: 'string' },
   json: { type: 'boolean' },
+  detach: { type: 'boolean' },
+  metric: { type: 'string' },
   format: { type: 'string' },
   comment: { type: 'string' },
   repo: { type: 'string' },
@@ -270,6 +282,12 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     throw new Error(`usage: doubletake ${command} <file> ${command === 'bench' ? '--base <app> ' : ''}--head <app>`);
   if (!flags.head || (command === 'bench' && !flags.base))
     throw new Error(`${command} needs ${command === 'bench' ? '--base and ' : ''}--head`);
+  if (flags.detach) {
+    const id = flags.id ?? newId('exp');
+    const args = process.argv.slice(2).filter((a) => a !== '--detach');
+    await detach([...args, '--id', id, ...(flags.json ? [] : ['--json'])], id);
+    return out(flags.json ? JSON.stringify({ id, state: 'running' }) : `${id}: running · doubletake progress ${id}`);
+  }
   if (flags.host) return remote(command, file, flags.host, flags);
   const loaded = await loadBench(file);
   const cases = selectCases(loaded, flags.case);
@@ -409,6 +427,43 @@ async function timeline(ref: string | undefined, flags: Flags): Promise<void> {
   out(`${all.map((t) => timelineText(t, experiment.device.platform)).join('\n\n')}\n\nSVG: ${files.join(', ')}`);
 }
 
+async function look(flags: Flags): Promise<void> {
+  const platform = platformOf(flags, []);
+  const device = await openDevice(platform, flags.device);
+  const png = resolve(flags.out ?? join(home(), 'look', `${new Date().toISOString().replaceAll(':', '-')}.png`));
+  await mkdir(dirname(png), { recursive: true });
+  const { elements, system } = await device.look(png);
+  const unit = platform === 'ios' ? 'points' : 'pixels';
+  if (flags.json) return out(JSON.stringify({ screenshot: png, unit, system: system ?? false, elements }, null, 2));
+  const named = elements.filter((e) => e.label || e.id);
+  const where = (e: (typeof elements)[number]) =>
+    [e.frame.x, e.frame.y, e.frame.w, e.frame.h].map(Math.round).join(',');
+  out(
+    [
+      png,
+      ...(system ? ['a system prompt is in front'] : []),
+      ...named.map((e) => `${e.type} ${JSON.stringify(e.label)}${e.id ? ` #${e.id}` : ''} at ${where(e)} (${unit})`),
+    ].join('\n'),
+  );
+}
+
+async function queryRuns(ref: string | undefined, flags: Flags): Promise<void> {
+  const { dir } = await loadExperiment(ref ?? 'latest');
+  out(JSON.stringify(await query(dir, { cases: flags.case, metric: flags.metric }), null, flags.json ? 2 : undefined));
+}
+
+async function jobProgress(id: string | undefined, flags: Flags): Promise<void> {
+  if (!id) throw new Error('usage: doubletake progress <experiment id>');
+  const p = await progress(id);
+  if (flags.json) return out(JSON.stringify(p, null, 2));
+  const exit = p.exit === undefined ? '' : ` (exit ${p.exit})`;
+  out(
+    [`${p.id}: ${p.state}${exit}`, ...p.log, ...(p.state === 'done' ? ['', `doubletake report ${p.id}`] : [])].join(
+      '\n',
+    ),
+  );
+}
+
 async function openTrace(ref: string | undefined, flags: Flags): Promise<void> {
   const { dir, experiment } = await loadExperiment(ref ?? 'latest');
   const { trace, runs, unplaced, traces, missing } = await openExperiment(dir, experiment);
@@ -473,6 +528,9 @@ async function main(): Promise<void> {
   if (command === 'report') return report(arg, flags);
   if (command === 'timeline') return timeline(arg, flags);
   if (command === 'open') return openTrace(arg, flags);
+  if (command === 'look') return look(flags);
+  if (command === 'query') return queryRuns(arg, flags);
+  if (command === 'progress') return jobProgress(arg, flags);
   if (command === 'status') return status();
   if (command === 'mcp') return serve();
   if (command === 'bundle') return bundle([arg, ...rest]);

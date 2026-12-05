@@ -239,6 +239,12 @@ function simulator(udid: string, name: string, os: string, axe: string | undefin
       // iOS asks "Open in …?" for every URL opened from outside; without AXe the prompt stays up.
       await input?.acceptOpen();
     },
+    async look(png) {
+      await simctl('io', udid, 'screenshot', png);
+      if (!input)
+        throw new Error('the accessibility tree on the iOS Simulator needs AXe: brew install cameroncooke/axe/axe');
+      return input.tree();
+    },
     async prepareInput() {
       // After setup and before the window: the app on screen sets the orientation AXe's points follow.
       if (input) screen = await input.screen();

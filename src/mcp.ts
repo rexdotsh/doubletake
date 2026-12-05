@@ -1,12 +1,22 @@
 import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import pkg from '../package.json' with { type: 'json' };
 import { isRecord } from './util.ts';
 
-// A stdio MCP server whose tools are the CLI's commands: same names, same flags, the CLI's own output.
-// Each call runs the CLI as a child, so a bench that takes minutes never blocks the server's reads.
+// A stdio MCP server whose tools are the CLI's commands: same names, same flags, the CLI's own output, and its
+// JSON as structuredContent where the command prints JSON. Each call runs the CLI as a child. A bench runs
+// detached (`bench --detach`): the call returns `{ id, state }` at once and `progress` follows it, so no client
+// times out on a bench that takes minutes.
 
-type Tool = { name: string; description: string; flags: Record<string, string>; positional?: string };
+type Tool = {
+  name: string;
+  description: string;
+  flags: Record<string, string>;
+  positional?: string;
+  /** Flags the server always passes. */
+  fixed?: string[];
+};
 
 const TOOLS: Tool[] = [
   {
@@ -32,7 +42,8 @@ const TOOLS: Tool[] = [
   {
     name: 'bench',
     description:
-      'A/B two builds in alternating pairs and give a verdict per case (minutes). Returns the experiment record.',
+      'Start an A/B of two builds in alternating pairs, a verdict per case. Runs in the background (minutes): returns { id, state: "running" } at once; follow it with progress, read it with report.',
+    fixed: ['--detach', '--json'],
     positional: 'file',
     flags: {
       base: 'the before build',
@@ -50,6 +61,36 @@ const TOOLS: Tool[] = [
       host: 'ssh command of the machine with the device',
       'host-init': 'shell run first on the host',
     },
+  },
+  {
+    name: 'progress',
+    description:
+      'A bench started by bench: state (running, done, failed, lost), exit code, its last log lines and, once done, the experiment record.',
+    positional: 'experiment',
+    fixed: ['--json'],
+    flags: {},
+  },
+  {
+    name: 'look',
+    description:
+      'What is on screen now: a screenshot (image) and the accessibility tree (type, label, id, frame; points on iOS, pixels on Android), to find what to tap.',
+    fixed: ['--json'],
+    flags: { platform: 'ios or android', device: 'udid, name or serial', out: 'where to write the PNG' },
+  },
+  {
+    name: 'query',
+    description:
+      "An experiment's runs as rows: case, block, side, run, warm-up, values and refusals (one metric with metric).",
+    positional: 'experiment',
+    fixed: ['--json'],
+    flags: { case: 'only this case', metric: 'only this metric' },
+  },
+  {
+    name: 'open',
+    description:
+      'Write one Perfetto trace of an experiment (blocks, runs, marks, phases, taps, CPU; Android device traces) for ui.perfetto.dev.',
+    positional: 'experiment',
+    flags: { out: 'the trace file' },
   },
   {
     name: 'report',
@@ -114,9 +155,29 @@ async function call(name: string, input: Record<string, unknown>): Promise<{ tex
       if (v === 'true') args.push('--profile');
     } else if (v) args.push(`--${flag}`, v);
   }
-  if (name === 'bench' || name === 'check') args.push('--json');
-  const { code, out } = name === 'bench' || name === 'check' ? await serialized(() => cli(args)) : await cli(args);
+  if (name === 'check') args.push('--json');
+  args.push(...(tool.fixed ?? []));
+  const { code, out } = name === 'check' ? await serialized(() => cli(args)) : await cli(args);
   return { text: out.trim(), error: code !== 0 && code !== 5 };
+}
+
+/** The tool result: the CLI's text, its JSON as structuredContent when it printed JSON, and look's screenshot. */
+export async function toolResult(text: string, error: boolean) {
+  let structured: unknown;
+  try {
+    structured = JSON.parse(text);
+  } catch {
+    structured = undefined;
+  }
+  const content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [
+    { type: 'text', text },
+  ];
+  const png = isRecord(structured) && typeof structured.screenshot === 'string' ? structured.screenshot : undefined;
+  if (png && !error)
+    content.push({ type: 'image', data: (await readFile(png)).toString('base64'), mimeType: 'image/png' });
+  // structuredContent is an object; a list (query's rows) goes under `rows`.
+  const object = Array.isArray(structured) ? { rows: structured } : isRecord(structured) ? structured : undefined;
+  return { content, ...(object && { structuredContent: object }), isError: error };
 }
 
 function reply(id: unknown, result: unknown): void {
@@ -149,9 +210,9 @@ export function serve(): void {
       reply(id, { tools: TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: schema(t) })) });
     else if (method === 'tools/call') {
       const input = isRecord(params.arguments) ? params.arguments : {};
-      void call(String(params.name), input).then(({ text, error }) =>
-        reply(id, { content: [{ type: 'text', text }], isError: error }),
-      );
+      void call(String(params.name), input)
+        .then(({ text, error }) => toolResult(text, error))
+        .then((r) => reply(id, r));
     } else
       process.stdout.write(
         `${JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: `no method ${String(method)}` } })}\n`,

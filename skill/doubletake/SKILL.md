@@ -62,3 +62,7 @@ Give a launch case `timeline: true`. The platform's lines (`rn.start`, `js.load`
 ## Limits
 
 Simulators and emulators run on the Mac: compare builds, never quote absolute times as a phone's. No UI frame metrics on iOS yet (Instruments). Cold starts are process-cold, not disk-cold.
+
+## Agents and MCP
+
+`doubletake look --platform ios|android` shows a screen (screenshot and accessibility tree) before you write a flow. `bench --detach` returns an experiment id at once; `progress <id>` follows it, `query <id> --metric m` gives every run's value or refusal, `report <id>` the verdicts. `doubletake mcp` serves the same commands as tools; there `bench` is always detached and JSON comes back as structuredContent.
