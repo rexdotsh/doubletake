@@ -25,16 +25,39 @@ test('a failing command ends the bench', async () => {
   expect(String(error)).toContain('DOUBLETAKE_BETWEEN_PAIRS exited 3: lock lost');
 });
 
-test('pairs alternate; after pauses the first side is balanced', () => {
+test('ordinary pairs and pairs after a pause each alternate, whatever the cadence', () => {
   const plain = pairOrder();
   expect([false, false, false, false].map(plain)).toEqual([true, false, true, false]);
-  // Pauses that always land where a head-first pair was due: they still split between the sides.
-  const order = pairOrder();
-  const firsts = [false, true, false, true, false, true, false, true].map(order);
-  const afterPause = firsts.filter((_, i) => i % 2 === 1);
-  expect(afterPause.filter(Boolean).length).toBe(2);
-  expect(afterPause.filter((x) => !x).length).toBe(2);
-  expect(Math.abs(firsts.filter(Boolean).length - firsts.filter((x) => !x).length)).toBeLessThanOrEqual(2);
+  for (const cadence of [
+    [false, true, false, true, false, true, false, true],
+    [
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+      true,
+      false,
+    ],
+  ]) {
+    const order = pairOrder();
+    const firsts = cadence.map(order);
+    for (const kind of [true, false]) {
+      const mine = firsts.filter((_, i) => cadence[i] === kind);
+      expect(Math.abs(mine.filter(Boolean).length - mine.filter((x) => !x).length)).toBeLessThanOrEqual(1);
+    }
+  }
 });
 
 test('a hook that outlives the deadline is killed with its children', async () => {

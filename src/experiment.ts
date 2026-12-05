@@ -200,20 +200,16 @@ export function betweenPairs(log: (line: string) => void, maxMs = BETWEEN_MAX_MS
 }
 
 /**
- * Which side goes first in each pair: alternating, except that a pair after a pause goes first with the side that
- * has gone first after a pause less often (alternation continues from it), so a lingering effect of the paused-for
- * work lands on both sides alike.
+ * Which side goes first in each pair: pairs after a pause and the other pairs alternate base-first and head-first
+ * each on their own, so both kinds are balanced whatever the pauses' cadence, and a lingering effect of the
+ * paused-for work lands on both sides alike.
  */
 export function pairOrder(): (afterPause: boolean) => boolean {
-  let next = true;
-  const firsts = { base: 0, head: 0 };
+  const next = { resumed: true, ordinary: true };
   return (afterPause) => {
-    let baseFirst = next;
-    if (afterPause) {
-      if (firsts.base !== firsts.head) baseFirst = firsts.base < firsts.head;
-      firsts[baseFirst ? 'base' : 'head']++;
-    }
-    next = !baseFirst;
+    const kind = afterPause ? 'resumed' : 'ordinary';
+    const baseFirst = next[kind];
+    next[kind] = !baseFirst;
     return baseFirst;
   };
 }
@@ -221,7 +217,10 @@ export function pairOrder(): (afterPause: boolean) => boolean {
 /** A pause between pairs: recorded in the experiment at once, so a case refused after it still shows it. */
 async function paused(o: BenchOptions, name: string, before: number): Promise<number> {
   const ms = await betweenPairs(o.log);
-  if (ms >= REWARM_MS) (o.experiment.pauses ??= []).push({ case: name, before_pair: before, s: Math.round(ms / 1000) });
+  if (ms >= REWARM_MS) {
+    (o.experiment.pauses ??= []).push({ case: name, before_pair: before, s: Math.round(ms / 1000) });
+    await saveExperiment(o.dir, o.experiment);
+  }
   return ms;
 }
 
@@ -554,13 +553,14 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     await compile(o, v);
     await quiet(o);
   };
-  await betweenPairs(o.log);
+  if (o.profile) await betweenPairs(o.log);
   await profiles(o, [o.base, o.head], prepare);
   const directed = o.experiment.series.filter(
     (s) => s.primary.verdict_kind === 'better' || s.primary.verdict_kind === 'worse',
   );
   if (o.autoProfile && directed.length) {
     o.log(`why: profiling ${directed.map((s) => s.case).join(', ')} (its primary moved; --why off skips this)`);
+    await betweenPairs(o.log);
     try {
       await profiles({ ...o, profile: o.autoProfile, cases: directed.map((s) => s.case) }, [o.base, o.head], prepare);
     } catch (error) {
