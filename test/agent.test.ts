@@ -8,6 +8,7 @@ import { checkAppId } from '../src/device.ts';
 import { detach, jobId, progress } from '../src/jobs.ts';
 import { TOOLS, toolResult } from '../src/mcp.ts';
 import { queryRuns } from '../src/query.ts';
+import { remotePlan } from '../src/remote.ts';
 import { claimExperiment, reserveExperiment } from '../src/store.ts';
 
 test('uiautomator dump: class, text or content-desc, resource id, pixel bounds and nesting', () => {
@@ -161,4 +162,13 @@ test('an experiment id is claimed once, atomically, by whichever run gets there 
 test('MCP tools that write files take no output path: the server owns where they go', () => {
   for (const name of ['look', 'open', 'timeline'])
     expect(Object.keys(TOOLS.find((t) => t.name === name)?.flags ?? {})).not.toContain('out');
+});
+
+test('each --host client gets its own remote work dir, and fetches the experiment only with its owner token', () => {
+  const a = remotePlan('exp_same', 'aaaa');
+  const b = remotePlan('exp_same', 'bbbb');
+  expect(a.work).not.toBe(b.work);
+  expect(a.work).toBe('.doubletake/runs/exp_same-aaaa');
+  expect(a.fetch).toContain(`"$(cat 'exp_same/.owner' 2>/dev/null)" = 'aaaa' ] && `);
+  expect(b.fetch).toContain(`= 'bbbb' ] && `);
 });

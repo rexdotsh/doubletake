@@ -13,7 +13,7 @@ import { symbolFiles } from './profile/session.ts';
 import { serve } from './mcp.ts';
 import { iosDevice, listSimulators } from './ios.ts';
 import type { Platform } from './metrics.ts';
-import { type Host, runRemote, sendArtifact } from './remote.ts';
+import { type Host, OWNER_ENV, OWNER_FILE, runRemote, sendArtifact } from './remote.ts';
 import { card, summary } from './report.ts';
 import { run, which } from './sh.ts';
 import { type Experiment, type Variant, claimExperiment, home, loadExperiment, newId } from './store.ts';
@@ -296,6 +296,9 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
   }
   const id = flags.id ?? newId('exp');
   const dir = await claimExperiment(id, process.env[CLAIM_ENV]);
+  // On a host, the client that sent this run proves it owns the experiment with its token before fetching it.
+  const owner = process.env[OWNER_ENV];
+  if (owner) await writeFile(join(dir, OWNER_FILE), owner);
   if (flags.host) return remote(command, file, flags.host, { ...flags, id });
   const loaded = await loadBench(file);
   const cases = selectCases(loaded, flags.case);
