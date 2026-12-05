@@ -4,19 +4,20 @@ import { compileWarnings } from '../src/experiment.ts';
 import { card } from '../src/report.ts';
 import type { Experiment } from '../src/store.ts';
 
-// `pm art dump <pkg>` (API 34+): the package's section, one line per ABI of each dex container.
+// `pm art dump <pkg>` (API 36 emulator), as read after `--reset` and `-f -m speed-profile` on a build without a
+// baseline profile (ids shortened); a second package follows.
 const DUMP = `[dev.example.app]
-  path: /data/app/~~x==/dev.example.app-y==/base.apk
-    arm64: [status=speed-profile] [reason=cmdline] [primary-abi]
-      [location is /data/app/~~x==/dev.example.app-y==/oat/arm64/base.odex]
+  path: /data/app/~~wCB0V2==/dev.example.app-Jf_ctO==/base.apk
+    arm64: [status=verify] [reason=cmdline] [primary-abi]
+      [location is /data/dalvik-cache/arm64/data@app@~~wCB0V2==@dev.example.app-Jf_ctO==@base.apk@classes.dex]
 [dev.example.other]
   path: /data/app/~~z==/dev.example.other-w==/base.apk
-    arm64: [status=verify] [reason=install] [primary-abi]
+    arm64: [status=speed-profile] [reason=install] [primary-abi]
 `;
 
 test('ART status: the package section only, its filters joined when they differ', () => {
-  expect(parseDexoptStatus(DUMP, 'dev.example.app')).toBe('speed-profile');
-  expect(parseDexoptStatus(DUMP, 'dev.example.other')).toBe('verify');
+  expect(parseDexoptStatus(DUMP, 'dev.example.app')).toBe('verify');
+  expect(parseDexoptStatus(DUMP, 'dev.example.other')).toBe('speed-profile');
   const split = `[dev.example.app]\n  path: base.apk\n    arm64: [status=speed] [reason=cmdline]\n  path: split_feature.apk\n    arm64: [status=verify] [reason=cmdline]\n`;
   expect(parseDexoptStatus(split, 'dev.example.app')).toBe('speed+verify');
   expect(parseDexoptStatus(DUMP, 'dev.example.missing')).toBeUndefined();

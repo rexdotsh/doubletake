@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { parseAmStart, parseGfxinfo, parseMeminfo } from '../src/android.ts';
+import { isEmulatorProcess, parseAmStart, parseGfxinfo, parseMeminfo } from '../src/android.ts';
 
 test('am start -W', () => {
   const out =
@@ -16,4 +16,14 @@ test('gfxinfo', () => {
 test('meminfo totals', () => {
   const out = '            TOTAL PSS:   153600            TOTAL RSS:   256000       TOTAL SWAP PSS:       12\n';
   expect(parseMeminfo(out)).toEqual({ pss: 150, rss: 250 });
+});
+
+test('the emulator behind a serial: its -port, or none for the first one', () => {
+  const qemu = '/sdk/emulator/qemu/darwin-aarch64/qemu-system-aarch64-headless -avd pixel -no-window';
+  expect(isEmulatorProcess(qemu, 'emulator-5554')).toBe(true);
+  expect(isEmulatorProcess(qemu, 'emulator-5556')).toBe(false);
+  expect(isEmulatorProcess(`${qemu} -port 5556`, 'emulator-5556')).toBe(true);
+  expect(isEmulatorProcess(`${qemu} -port 5556`, 'emulator-5554')).toBe(false);
+  expect(isEmulatorProcess('/usr/bin/node app.js -port 5554', 'emulator-5554')).toBe(false);
+  expect(isEmulatorProcess(qemu, 'R58M123')).toBe(false);
 });

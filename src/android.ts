@@ -78,6 +78,17 @@ export function parseDexoptStatus(out: string, pkg: string): string | undefined 
   return statuses.size ? [...statuses].toSorted().join('+') : undefined;
 }
 
+/**
+ * Whether a host process is the emulator behind `serial`: qemu started with its console port, or with no `-port`
+ * at all, which takes the first free one (5554 when it is the only emulator).
+ */
+export function isEmulatorProcess(command: string, serial: string): boolean {
+  const port = /^emulator-(\d+)$/.exec(serial)?.[1];
+  if (!port || !/qemu-system/.test(command)) return false;
+  const given = /(?:^|\s)-port\s+(\d+)/.exec(command)?.[1];
+  return (given ?? '5554') === port;
+}
+
 /** "0:01.23" (toybox ps TIME+) to ms. */
 function timePlus(text: string): number {
   const parts = text.trim().split(':').map(Number);
@@ -137,10 +148,7 @@ function device(
     platform: 'android',
     id: serial,
     // An emulator is a host qemu process started with its console port, which the serial carries.
-    isHostProcess: (command) =>
-      /qemu-system/.test(command) &&
-      /^emulator-\d+$/.test(serial) &&
-      command.includes(`-port ${serial.slice('emulator-'.length)}`),
+    isHostProcess: (command) => isEmulatorProcess(command, serial),
     name,
     os,
     async prepare() {
