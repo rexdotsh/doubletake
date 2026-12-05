@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { validate } from '../src/bench.ts';
 import type { Device, LogTap } from '../src/device.ts';
+import { type ProbeSession, readProbe } from '../src/probe.ts';
 import { runOnce } from '../src/run.ts';
 import { sleep } from '../src/sh.ts';
 
@@ -56,4 +57,32 @@ test("thread reads stay outside the frame counters' span", async () => {
   // 10 frames over the ~200 ms idle window; the two 300 ms reads inside the span would bring it under 15 fps.
   expect(got.values['frames.idle']).toBeGreaterThan(30);
   expect(got.values['cpu.ui']).toBe(0);
+});
+
+test("thread reads stay outside an aggregate probe's span", async () => {
+  const { device, tap } = fake(() => undefined);
+  let began = 0;
+  const probe: ProbeSession = {
+    begin: async () => void (began = Date.now()),
+    // A bridge that counts from begin to read and says how long: the reads must not widen that past tolerance.
+    read: async (window) => readProbe({ requests: 2, ms: Date.now() - began }, window),
+    stop: async () => undefined,
+  };
+  const parsed = validate({
+    probe: { cdp: 'http://localhost:8081' },
+    cases: { a: { idle: '200ms', primary: 'probe.requests', metrics: ['cpu.ui'] } },
+  }).cases.a;
+  if (!parsed) throw new Error('no case');
+  const got = await runOnce({
+    device,
+    appId: 'app',
+    bench: { app: {}, cases: {} },
+    case: parsed,
+    tap,
+    offset: 0,
+    dir: '.',
+    probe,
+  });
+  expect(got.refused['probe.requests']).toBeUndefined();
+  expect(got.values['probe.requests']).toBe(2);
 });

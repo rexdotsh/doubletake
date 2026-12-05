@@ -62,18 +62,22 @@ export function threadCpu(
   platform: Platform,
   wanted: readonly string[],
   after: readonly ThreadCpu[],
-  before: readonly ThreadCpu[] = [],
+  before?: readonly ThreadCpu[],
 ): { values: Record<string, number>; refused: Record<string, string> } {
   const values: Record<string, number> = {};
   const refused: Record<string, string> = {};
-  const start = new Map(before.map((t) => [t.tid, t.ms]));
+  if (before?.length === 0) {
+    for (const m of wanted) refused[m] = 'NoThread: the thread read at the start of the window gave no readings';
+    return { values, refused };
+  }
+  const start = new Map((before ?? []).map((t) => [t.tid, t.ms]));
   const spent = (t: ThreadCpu) => Math.max(0, t.ms - (start.get(t.tid) ?? 0));
   for (const metric of wanted) {
     if (metric === 'cpu.ui') {
       const main = after.find((t) => t.main);
-      const opened = before.find((t) => t.main);
+      const opened = before?.find((t) => t.main);
       if (!main) refused[metric] = 'NoThread: the main thread could not be read';
-      else if (before.length && opened?.tid !== main.tid)
+      else if (before && opened?.tid !== main.tid)
         refused[metric] = 'NoThread: the main thread could not be read at both edges of the window';
       else values[metric] = spent(main);
       continue;
@@ -84,7 +88,7 @@ export function threadCpu(
       continue;
     }
     const matched = after.filter((t) => names.includes(t.name));
-    const ended = before.filter((t) => names.includes(t.name) && !after.some((a) => a.tid === t.tid));
+    const ended = (before ?? []).filter((t) => names.includes(t.name) && !after.some((a) => a.tid === t.tid));
     if (ended.length)
       refused[metric] =
         `ThreadEnded: ${ended.map((t) => `${t.name} (${t.tid})`).join(', ')} ended in the window, so its CPU is lost`;

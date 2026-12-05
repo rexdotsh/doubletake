@@ -304,10 +304,11 @@ async function windowRun(
   const recording = ctx.video ? await device.record(ctx.video) : undefined;
   filming.recording = recording;
   if (recording) await sleep(1000);
-  const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
-  // Thread reads stay outside the frame counters' reset→read span, which frames.idle divides by.
+  // Thread reads stay outside the probe's and the frame counters' spans, which other metrics are measured over;
+  // the probe's own calls to the app then fall inside the thread window, alike on both sides.
   const threads = declared(c, THREAD_METRICS);
   const threadsBefore = threads.length ? await device.threads(pid) : [];
+  const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
   // A counter's snapshot is taken somewhere inside its adb call: time it at the call's midpoint.
   const resetAt = Date.now();
   await device.frames?.reset(appId);
@@ -325,10 +326,10 @@ async function windowRun(
   const readAt = Date.now();
   const frames = await device.frames?.read(appId);
   const framesTo = (readAt + Date.now()) / 2;
-  if (threads.length)
-    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(pid), threadsBefore));
   const span = { from: start + ctx.offset, to: end + ctx.offset };
   const probed = probe?.ok ? await probeCall(() => ctx.probe?.read(span), refused) : undefined;
+  if (threads.length)
+    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(pid), threadsBefore));
   if (probed?.value) {
     const got = probed.value;
     for (const [m, v] of Object.entries(probeValues(got.detail))) if (!got.refused[m]) values[m] = v;

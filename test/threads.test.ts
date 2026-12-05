@@ -75,3 +75,14 @@ test('an unreadable lowest id leaves no main thread; a main that changed between
     'NoThread: the main thread could not be read at both edges',
   );
 });
+
+test('an opening read with no readings refuses the window, never counts from the process start', () => {
+  const after = [t(1, '', 900, true), t(2, 'mqt_v_js', 400)];
+  expect(threadCpu('android', ['cpu.ui', 'cpu.js'], after, [])).toEqual({
+    values: {},
+    refused: {
+      'cpu.ui': 'NoThread: the thread read at the start of the window gave no readings',
+      'cpu.js': 'NoThread: the thread read at the start of the window gave no readings',
+    },
+  });
+});
