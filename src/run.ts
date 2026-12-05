@@ -42,6 +42,8 @@ type Filmed = {
   recording?: Recording;
   action: number;
   window: { from: number; to: number };
+  threads?: { from: number; to: number };
+  clock?: number;
   probe?: ProbeDetail;
   taps?: Tap[];
   responses?: TimedResponse[];
@@ -66,8 +68,12 @@ export type RunResult = {
   window?: { from: number; to: number };
   /** Device clock minus host clock, ms, for this run's block. */
   offset?: number;
-  /** The Android input trace this run recorded, kept for `doubletake open`. */
+  /** The Android input trace this run recorded, kept for `doubletake open` (relative to the experiment). */
   trace?: string;
+  /** When the per-thread CPU reads were taken (host clock): the span `cpu.js` and the like cover. */
+  threads?: { from: number; to: number };
+  /** Device CLOCK_MONOTONIC minus the device's wall clock, ms, from the run's input trace. */
+  clock?: number;
 };
 
 export type RunContext = {
@@ -394,11 +400,14 @@ async function windowRun(
   if (recording) await sleep(1000);
   // Thread reads stay outside the probe's and the frame counters' spans, which other metrics are measured over;
   // the probe's own calls to the app then fall inside the thread window, alike on both sides.
-  const threads = declared(c, THREAD_METRICS);
-  const threadsBefore = threads.length ? await device.threads(pid) : [];
+  // The input trace starts before and stops after the thread reads, so its start-up and its shutdown (a status bar
+  // redraw, perfetto writing, a file pull) stay outside every measured span.
   const tapping = declares(c, INTERACTION_METRICS);
   const trace = tapping ? await traceInput(device, pid, refused) : undefined;
   filming.trace = trace;
+  const threads = declared(c, THREAD_METRICS);
+  const threadsFrom = Date.now();
+  const threadsBefore = threads.length ? await device.threads(pid) : [];
   const inputs: Input[] = [];
   if (tapping) state.inputs = inputs;
   const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
@@ -420,6 +429,11 @@ async function windowRun(
   const readAt = Date.now();
   const frames = await device.frames?.read(appId);
   const framesTo = (readAt + Date.now()) / 2;
+  const span = { from: start + ctx.offset, to: end + ctx.offset };
+  const probed = probe?.ok ? await probeCall(() => ctx.probe?.read(span), refused) : undefined;
+  if (threads.length)
+    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(pid), threadsBefore));
+  const threadsTo = Date.now();
   const traced = await trace?.stop(ctx.trace);
   filming.trace = undefined;
   let downs: Tap[] = [];
@@ -430,10 +444,6 @@ async function windowRun(
         refused,
       )?.map((r, k) => Object.assign(r, { at: get(downs, k).at - traced.realtime - ctx.offset }))
     : undefined;
-  const span = { from: start + ctx.offset, to: end + ctx.offset };
-  const probed = probe?.ok ? await probeCall(() => ctx.probe?.read(span), refused) : undefined;
-  if (threads.length)
-    addThreads(values, refused, threadCpu(device.platform, threads, await device.threads(pid), threadsBefore));
   if (probed?.value) {
     const got = probed.value;
     for (const [m, v] of Object.entries(probeValues(got.detail))) if (!got.refused[m]) values[m] = v;
@@ -489,6 +499,8 @@ async function windowRun(
     recording,
     action: start,
     window: { from: start, to: end },
+    threads: threads.length ? { from: threadsFrom, to: threadsTo } : undefined,
+    clock: traced?.realtime,
     probe: probed?.value?.detail,
     taps,
     responses: timed,
@@ -550,7 +562,7 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
       });
     throw error;
   }
-  const { recording, action, probe, taps, responses: traced, window } = outcome;
+  const { recording, action, probe, taps, responses: traced, window, threads, clock } = outcome;
   const shot = recording
     ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps)
     : undefined;
@@ -561,7 +573,8 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
     probe,
     taps: traced ?? shot?.taps,
     window,
+    threads,
+    clock,
     offset: ctx.offset,
-    trace: ctx.trace,
   };
 }

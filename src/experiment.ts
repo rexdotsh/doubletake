@@ -175,7 +175,11 @@ async function measureBlock(o: BenchOptions, name: string, c: Case, v: Variant, 
       const traced =
         [c.primary, ...(c.metrics ?? [])].some((m) => INTERACTION_METRICS.includes(m)) &&
         o.device.traceInput !== undefined;
-      const trace = traced ? join(o.dir, 'traces', `${clip}-${v.role}-${i}.pftrace`) : undefined;
+      // Relative to the experiment, so it still resolves after --host copies the experiment back.
+      const kept = traced
+        ? join('traces', `${o.cases.indexOf(name)}-${name.replace(/[^\w-]+/g, '_')}-${tag}-${v.role}-${i}.pftrace`)
+        : undefined;
+      const trace = kept && join(o.dir, kept);
       if (trace) await mkdir(dirname(trace), { recursive: true });
       const result = await runOnce({
         device: o.device,
@@ -191,7 +195,7 @@ async function measureBlock(o: BenchOptions, name: string, c: Case, v: Variant, 
       });
       await appendFile(
         join(o.dir, 'runs.ndjson'),
-        `${JSON.stringify({ case: name, kind: caseKind(c), block: tag, role: v.role, run: i, warmup: i < o.warmup, ...result })}\n`,
+        `${JSON.stringify({ case: name, kind: caseKind(c), block: tag, role: v.role, run: i, warmup: i < o.warmup, ...result, ...(kept && { trace: kept }) })}\n`,
       );
       if (i >= o.warmup) runs.push(result);
     }

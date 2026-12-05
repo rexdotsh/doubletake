@@ -398,12 +398,19 @@ async function timeline(ref: string | undefined, flags: Flags): Promise<void> {
 
 async function openTrace(ref: string | undefined, flags: Flags): Promise<void> {
   const { dir, experiment } = await loadExperiment(ref ?? 'latest');
-  const { trace, runs, traces } = await openExperiment(dir, experiment);
+  const { trace, runs, unplaced, traces, missing } = await openExperiment(dir, experiment);
   const file = flags.out ? resolve(flags.out) : join(dir, 'timeline.pftrace');
   await writeFile(file, trace);
-  out(
-    `${file}: ${runs} runs${traces ? `, ${traces} Android input trace${traces === 1 ? '' : 's'}` : ''} · open it at https://ui.perfetto.dev`,
-  );
+  const notes = [
+    traces ? `${traces} Android input trace${traces === 1 ? '' : 's'}` : '',
+    missing.length
+      ? `${missing.length} kept trace${missing.length === 1 ? '' : 's'} missing (${missing.join(', ')})`
+      : '',
+    unplaced
+      ? `${unplaced} run${unplaced === 1 ? '' : 's'} without a capture left out: the device's wall clock moved between captures`
+      : '',
+  ].filter(Boolean);
+  out(`${file}: ${runs} runs${notes.map((n) => `, ${n}`).join('')} · open it at https://ui.perfetto.dev`);
 }
 
 async function bundle(files: (string | undefined)[]): Promise<void> {
