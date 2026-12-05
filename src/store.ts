@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import type { CompileMode } from './device.ts';
 import type { Platform } from './metrics.ts';
 import type { ProbeDetail } from './probe.ts';
 import type { ProfileRefusal, ProfileResult } from './profile/result.ts';
@@ -53,6 +54,8 @@ export type Experiment = {
     warmup_blocks: number;
     order: 'ABBA';
     install: 'side-by-side' | 'sequential';
+    /** Android: the ART state each block was put in, and the compiler filter each side read after. */
+    compile?: { mode: CompileMode; read: Partial<Record<Variant['role'], string[]>> };
   };
   decided: boolean;
   series: Series[];

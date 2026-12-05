@@ -5,7 +5,7 @@ import { parseArgs } from 'node:util';
 import pkg from '../package.json' with { type: 'json' };
 import { type Bench, allSteps, loadBench, ms } from './bench.ts';
 import type { Device } from './device.ts';
-import { Refusal } from './device.ts';
+import { COMPILE_MODES, type CompileMode, Refusal } from './device.ts';
 import { androidDevice } from './android.ts';
 import { appRoot, bundleReport, groupAppCode, readBundle } from './bundle.ts';
 import { runBench, runCheck } from './experiment.ts';
@@ -54,6 +54,9 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   --base-mapping, --head-mapping <file>  the R8 mapping (default: <build>.mapping.txt beside the build)
   --side-by-side          iOS: install both builds as copies under <bundle id>.doubletake{base,head}, so both stay
                           installed (no reinstall per block); copies have no entitlements and fresh containers
+  --compile <mode>        Android: the ART state each block starts in, after clearing earlier blocks' JIT
+                          profiles: speed-profile (default: the profiles ART has at compile time, such as an installed baseline profile),
+                          verify (no AOT code), speed (all AOT), or none (left as installed)
   --queue <duration>      how long the whole bench may wait for a quiet host (default 30m), then exit 4
   --fail-on-regression    exit 6 when a primary is worse (CI)
   --json                  print the experiment record
@@ -76,6 +79,7 @@ type Flags = {
   id?: string;
   video?: string;
   queue?: string;
+  compile?: string;
   'side-by-side'?: boolean;
   'fail-on-regression'?: boolean;
   profile?: boolean;
@@ -109,6 +113,7 @@ const OPTIONS = {
   id: { type: 'string' },
   video: { type: 'string' },
   queue: { type: 'string' },
+  compile: { type: 'string' },
   'side-by-side': { type: 'boolean' },
   'fail-on-regression': { type: 'boolean' },
   profile: { type: 'boolean' },
@@ -129,6 +134,12 @@ const OPTIONS = {
 
 const out = (s: string): void => void process.stdout.write(`${s}\n`);
 const log = (s: string): void => void process.stderr.write(`${s}\n`);
+
+function compileMode(flag: string | undefined): CompileMode {
+  const mode = COMPILE_MODES.find((m) => m === (flag ?? 'speed-profile'));
+  if (!mode) throw new Error(`--compile is ${COMPILE_MODES.join(', ')}, not ${flag}`);
+  return mode;
+}
 
 function platformOf(flags: Flags, specs: (string | undefined)[]): Platform {
   if (flags.platform === 'ios' || flags.platform === 'android') return flags.platform;
@@ -210,7 +221,7 @@ async function remote(command: 'bench' | 'check', file: string, ssh: string, fla
       .map((s) => basename((s ?? '').replace(/^host:/, '')).replace(/\.(app|apk)\/?$/, ''))
       .join(',');
   const passthrough = (
-    ['pairs', 'runs', 'warmup', 'device', 'video', 'queue', 'profile-pairs', 'metro'] as const
+    ['pairs', 'runs', 'warmup', 'device', 'video', 'queue', 'compile', 'profile-pairs', 'metro'] as const
   ).flatMap((k) => {
     const v = flags[k];
     return v ? [`--${k}`, v] : [];
@@ -263,6 +274,7 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
   const loaded = await loadBench(file);
   const cases = selectCases(loaded, flags.case);
   const platform = platformOf(flags, [flags.base, flags.head]);
+  if (flags.compile && platform !== 'android') throw new Error('--compile is for Android (ART) builds');
   const device = await openDevice(platform, flags.device);
   const [baseLabel, headLabel] = flags.labels?.split(',') ?? [];
   let head = await variant(device, 'head', flags.head, headLabel);
@@ -318,6 +330,7 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
       warmup_blocks: 1,
       order: 'ABBA',
       install: base.appId === head.appId ? 'sequential' : 'side-by-side',
+      ...(platform === 'android' && { compile: { mode: compileMode(flags.compile), read: {} } }),
     },
     decided: false,
     series: [],

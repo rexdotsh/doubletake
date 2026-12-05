@@ -65,6 +65,28 @@ async function install(o: Pick<BenchOptions, 'device'>, v: Variant): Promise<voi
   else if (!(await o.device.isInstalled(v.appId))) throw new Error(`${v.appId} is not installed on ${o.device.name}`);
 }
 
+/** Before each block (after its install): the ART state the experiment declared, and what the side read after. */
+async function compile(o: Pick<BenchOptions, 'device' | 'experiment'>, v: Variant): Promise<void> {
+  const plan = o.experiment.plan.compile;
+  if (!plan || !o.device.compile) return;
+  const read = await o.device.compile(v.appId, plan.mode);
+  const seen = (plan.read[v.role] ??= []);
+  if (!seen.includes(read)) seen.push(read);
+}
+
+/** Sides whose code ran in different ART states: a real difference between the builds, or drift, but never hidden. */
+export function compileWarnings(plan: Experiment['plan']): string[] {
+  const read = plan.compile?.read;
+  if (!read) return [];
+  const sides = Object.entries(read).map(([role, states]) => `${role} ${states.join(' then ')}`);
+  const all = new Set(Object.values(read).flat());
+  return all.size > 1
+    ? [
+        `the sides read different ART states after compiling ${plan.compile?.mode} (${sides.join(', ')}): speed-profile compiles only what profiles ART has at that moment (none reads verify; a baseline profile the app installs at run time is not used yet), and the comparison includes that`,
+      ]
+    : [];
+}
+
 const busyWith = (top: Others['top']) =>
   top.map((t) => `${t.name} ${t.cores.toFixed(1)}`).join(', ') || 'nothing that stayed between samples';
 
@@ -73,7 +95,8 @@ const BUSY_SHARE = 0.5;
 
 const limit = () => cpus().length * BUSY_SHARE;
 
-const isDevice = (o: Pick<BenchOptions, 'device'>) => (command: string) => o.device.isHostProcess(command);
+const isDevice = (o: Pick<BenchOptions, 'device'>) => (command: string, pid: number) =>
+  o.device.isHostProcess(command, pid);
 
 /**
  * Waits until other processes use under half the host's cores over 5 s. All waits of one experiment share one
@@ -144,8 +167,9 @@ async function watched<T>(o: Pick<BenchOptions, 'device' | 'dir'>, at: object, m
  * pair-mate never had. Processes that start and end between two samples are not seen.
  */
 async function block(o: BenchOptions, name: string, c: Case, v: Variant, tag: string): Promise<Block> {
-  // Installing is outside the watched window: the simulator's and adb's host services do that work.
+  // Installing and compiling are outside the watched window: the device's host services do that work.
   if (o.base.appId === o.head.appId) await install(o, v);
+  await compile(o, v);
   await quiet(o);
   const { result, others } = await watched(o, { case: name, block: tag, role: v.role }, () =>
     measureBlock(o, name, c, v, tag),
@@ -351,6 +375,7 @@ async function film(o: BenchOptions, name: string): Promise<string> {
   const clips: Clip[] = [];
   for (const v of [o.base, o.head]) {
     if (o.base.appId === o.head.appId) await install(o, v);
+    await compile(o, v);
     const tap = await o.device.logs(v.appId);
     try {
       const offset = await o.device.clockOffset();
@@ -407,8 +432,10 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   }
   await profiles(o, [o.base, o.head], async (v) => {
     if (o.base.appId === o.head.appId) await install(o, v);
+    await compile(o, v);
     await quiet(o);
   });
+  o.experiment.warnings.push(...compileWarnings(o.experiment.plan));
   o.experiment.decided = !o.experiment.refused_cases?.length && o.experiment.series.every((s) => s.primary.decided);
   if (o.video && o.experiment.refused_cases?.some((r) => r.case === o.video))
     o.log(`${o.video}: refused, so not filmed`);
@@ -479,6 +506,7 @@ async function check(o: Omit<BenchOptions, 'base' | 'pairs' | 'warmup'>): Promis
     const c = caseOf(o.bench, name);
     const b = await checkCase(c.primary, async () => {
       await install(o, o.head);
+      await compile(o, o.head);
       const { result, others } = await watched(o, { case: name, block: 'check', role: o.head.role }, () =>
         measureBlock({ ...o, base: o.head, pairs: 1, warmup: 0, runs: 1 }, name, { ...c, runs: 1 }, o.head, 'check'),
       );
@@ -497,7 +525,10 @@ async function check(o: Omit<BenchOptions, 'base' | 'pairs' | 'warmup'>): Promis
     // Saved after every case, so a check cut short keeps what it measured.
     await saveExperiment(o.dir, o.experiment);
   }
-  await profiles({ ...o, warmup: 0 }, [o.head], (v) => install(o, v));
+  await profiles({ ...o, warmup: 0 }, [o.head], async (v) => {
+    await install(o, v);
+    await compile(o, v);
+  });
   await saveExperiment(o.dir, o.experiment);
   return o.experiment;
 }
