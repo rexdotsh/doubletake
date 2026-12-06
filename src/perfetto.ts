@@ -127,7 +127,8 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     if (at === undefined) throw new Error(`the trace times a packet with clock ${clock}, which its snapshot lacks`);
     return (ts - at + mono) / 1e6;
   };
-  const downs: number[] = [];
+  const downs: { t: number; id?: number }[] = [];
+  const dispatched = new Set<number>();
   // Open frames by cookie: an app's surface frames (start, display frame token, own token), its expected surface
   // frames (own token) and every actual and expected display frame (token).
   type Surface = { begun: number; token: number; unknown: boolean; surface?: number };
@@ -161,6 +162,9 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     if (input) {
       const event = message(input);
       const motion = one(event, 1)?.bytes ?? one(event, 2)?.bytes;
+      const dispatch = one(event, 5)?.bytes;
+      const sent = dispatch && one(message(dispatch), 1)?.v;
+      if (sent !== undefined) dispatched.add(sent);
       if (motion) {
         const m = message(motion);
         const time = one(m, 2)?.v;
@@ -169,7 +173,7 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
           ((one(m, 3)?.v ?? 0) & SOURCE_TOUCHSCREEN) === SOURCE_TOUCHSCREEN &&
           time !== undefined
         )
-          downs.push(time / 1e6);
+          downs.push({ t: time / 1e6, id: one(m, 1)?.v });
       }
     }
     if (ts === undefined) continue;
@@ -234,9 +238,7 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     return unknown || present.unknown ? [{ begun, shown: present.t, unverified: true }] : [{ begun, shown: present.t }];
   });
   return {
-    // One touch dispatched to two windows (the app and an overlay watching outside touches) is logged twice, with
-    // the same event time.
-    downs: [...new Set(downs)].toSorted((a, b) => a - b),
+    downs: oneEach(downs, dispatched),
     frames: frames.toSorted((a, b) => a.shown - b.shown),
     realtime: (mono - wall) / 1e6,
     boottime: (mono - boot) / 1e6,
@@ -297,6 +299,19 @@ function hitches(
 }
 
 /** The AndroidInputEvent of a packet: its own field before Android 16, inside winscope_extensions after. */
+/**
+ * Touch-down times, one per touch. With an overlay up (a system panel), Android logs a second motion event (its own
+ * id) at the same event time that no window was ever dispatched: when one of a same-time pair reached a window, the
+ * other is dropped. Any other duplicate is kept, for the taps' count to refuse.
+ */
+function oneEach(downs: readonly { t: number; id?: number }[], dispatched: ReadonlySet<number>): number[] {
+  const reached = (d: { id?: number }) => d.id !== undefined && dispatched.has(d.id);
+  return downs
+    .filter((d) => reached(d) || !downs.some((o) => o !== d && o.t === d.t && reached(o)))
+    .map((d) => d.t)
+    .toSorted((a, b) => a - b);
+}
+
 function inputEvent(p: Map<number, Field[]>): Uint8Array | undefined {
   const direct = one(p, 106)?.bytes;
   if (direct) return direct;

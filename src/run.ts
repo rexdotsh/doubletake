@@ -10,6 +10,7 @@ import { THREAD_METRICS, threadCpu } from './threads.ts';
 import {
   INTERACTION_METRICS,
   type Input,
+  type Move,
   type Response,
   type Tap,
   interactionValues,
@@ -487,7 +488,7 @@ async function windowRun(
   const threadsFrom = Date.now();
   const threadsBefore = threads.length ? await device.threads(pid) : [];
   const inputs: Input[] = [];
-  const moves: number[] = [];
+  const moves: Move[] = [];
   if (tapping) Object.assign(state, { inputs, moves });
   const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
   // A counter's snapshot is taken somewhere inside its adb call: time it at the call's midpoint.
@@ -530,7 +531,7 @@ async function windowRun(
         at: onBoot(t.at),
         until: onBoot(t.until),
       }));
-      videoTaps = bounded(onScreen, moves);
+      videoTaps = bounded(onScreen, moves, (t) => t + ctx.offset);
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
@@ -541,7 +542,7 @@ async function windowRun(
       ? tapMetrics(
           () => {
             const onTrace = (t: number) => t + ctx.offset + traced.realtime;
-            downs = bounded(tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)), moves.map(onTrace));
+            downs = bounded(tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)), moves, onTrace);
             return responses(downs, traced.frames);
           },
           values,

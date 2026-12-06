@@ -3,7 +3,7 @@ import type { Step } from './bench.ts';
 import { ms } from './bench.ts';
 import type { Action, Device, Launched, LogTap } from './device.ts';
 import type { SdkEvent } from './events.ts';
-import type { Input } from './interaction.ts';
+import type { Input, Move } from './interaction.ts';
 import { maestro } from './maestro.ts';
 import { run, sleep } from './sh.ts';
 
@@ -24,7 +24,7 @@ export type FlowState = {
   /** Set for a timed window that measures taps: each one sent, in order. */
   inputs?: Input[];
   /** With `inputs`: when each step between taps that may change the screen (`open`, `shell`) began, host clock. */
-  moves?: number[];
+  moves?: Move[];
   /** Inside a measured window: input takes no path whose own cost differs between runs (Android: no Maestro). */
   timed?: boolean;
   /** A launch here is timed by `launch.visual`, which needs its verified process start. */
@@ -81,7 +81,7 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
     if (step === 'launch') await launch(state);
     else if (step === 'terminate') await state.device.terminate(state.appId);
     else if ('open' in step) {
-      state.moves?.push(Date.now());
+      state.moves?.push({ after: state.inputs?.length ?? 0, at: Date.now() });
       await act(() => state.device.openUrl(step.open));
     } else if ('wait' in step) {
       const name = step.wait.slice('mark:'.length);
@@ -95,7 +95,7 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
     } else if ('sleep' in step) await sleep(ms(step.sleep));
     else if ('maestro' in step) await act(() => maestro(state.device.id, resolve(state.dir, step.maestro), step.env));
     else if ('shell' in step) {
-      state.moves?.push(Date.now());
+      state.moves?.push({ after: state.inputs?.length ?? 0, at: Date.now() });
       // The device's serial or udid, so a step can address it (`adb -s "$DOUBLETAKE_DEVICE" shell input keyevent 4`).
       await act(() => run('sh', ['-c', step.shell], { cwd: state.dir, env: { DOUBLETAKE_DEVICE: state.device.id } }));
     } else if ('repeat' in step) for (let i = 0; i < step.times; i++) await runSteps(step.repeat, state);
