@@ -309,6 +309,7 @@ async function measureSteady(o: BenchOptions): Promise<void> {
     if (cores > limit()) {
       // Something started meanwhile: wait for quiet again, on the same --queue budget as any busy wait.
       o.queue.waitedMs += after.at - before.at;
+      if (o.deadline !== undefined && Date.now() >= o.deadline) throw new Cut();
       if (o.queue.waitedMs > o.queue.budgetMs)
         throw new Refusal(
           'Background',
