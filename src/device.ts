@@ -56,6 +56,8 @@ export interface Recording {
   readonly startedAt?: number;
   /** Android, once stopped: host clock minus the device's boot clock, from the same frame-clock sample. */
   readonly bootToHost?: number;
+  /** Android, once stopped: the first frame on the device's boot clock (the recorder's own), for device-timed events. */
+  readonly deviceStartedAt?: number;
   /** Stops recording and returns the local path of the video. */
   stop(): Promise<string>;
   /** Why the recording no longer shows the app (it moved to another display: a foldable opened), if it does not. */

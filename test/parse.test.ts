@@ -111,3 +111,12 @@ test('launch.visual counts from the launch on the clip clock, or is refused, nev
     "ClipAfterLaunch: the recording's first frame came 500 ms after the launch",
   );
 });
+
+test('watch narrows tap timing to a region, and only for a case that times taps', () => {
+  const tapCase = { run: [{ tap: [0.5, 0.9] }, { sleep: '1s' }], primary: 'interaction.p50', watch: [0, 0.9, 1, 0.1] };
+  expect(validate({ cases: { a: tapCase } }).cases.a?.watch).toEqual([0, 0.9, 1, 0.1]);
+  expect(() => validate({ cases: { a: { idle: '5s', primary: 'cpu.idle', watch: [0, 0, 1, 1] } } })).toThrow(
+    /watch is where taps are timed/,
+  );
+  expect(() => validate({ cases: { a: { ...tapCase, watch: [0, 0.9, 1] } } })).toThrow();
+});

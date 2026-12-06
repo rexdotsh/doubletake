@@ -39,6 +39,12 @@ export type Case = {
   idle?: string;
   /** Runs per block (median per block). */
   runs?: number;
+  /**
+   * Tap metrics from the screen recording's first change inside this region, fractions [x, y, w, h] of the
+   * screen, rather than the platform's frames: on Android (API 35+: its input trace and screenrecord's frame clock)
+   * instead of FrameTimeline presents; on iOS, the recording it already uses, narrowed to the region.
+   */
+  watch?: [number, number, number, number];
   /** Equivalence bound for `same`, as a percentage. */
   bound?: string;
   /**
@@ -263,7 +269,7 @@ function steps(value: unknown, where: string): Step[] {
 
 function parseCase(value: unknown, where: string): Case {
   const c = object(value, where);
-  keys(c, ['primary', 'metrics', 'launch', 'setup', 'run', 'idle', 'runs', 'bound', 'floor'], where);
+  keys(c, ['primary', 'metrics', 'launch', 'setup', 'run', 'idle', 'runs', 'watch', 'bound', 'floor'], where);
   const kinds = ['launch', 'run', 'idle'].filter((k) => c[k] !== undefined);
   if (kinds.length !== 1) throw new Error(`${where}: a case has exactly one of launch, run or idle`);
   let launch: Case['launch'];
@@ -314,9 +320,16 @@ function parseCase(value: unknown, where: string): Case {
     run,
     idle: optional(c.idle, (v) => duration(v, `${where}.idle`)),
     runs: optional(c.runs, (v) => count(v, `${where}.runs`)),
+    watch: optional(c.watch, (v) => watchRegion(v, declared, `${where}.watch`)),
     bound: optional(c.bound, (v) => (pct(string(v, `${where}.bound`)), string(v, `${where}.bound`))),
     floor: optional(c.floor, (v) => (pct(string(v, `${where}.floor`)), string(v, `${where}.floor`))),
   };
+}
+
+function watchRegion(value: unknown, declared: unknown[], where: string): [number, number, number, number] {
+  if (!declared.some((m) => typeof m === 'string' && m.startsWith('interaction.')))
+    throw new Error(`${where}: watch is where taps are timed: it needs interaction.* metrics`);
+  return region(value, where);
 }
 
 function region(value: unknown, where: string): [number, number, number, number] {

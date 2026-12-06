@@ -29,6 +29,7 @@ import {
   decodeTimed,
   transition,
   visualTimes,
+  within,
 } from './visual.ts';
 
 type RunValues = Record<string, number>;
@@ -49,6 +50,8 @@ type Filmed = {
   launched?: Launched;
   probe?: ProbeDetail;
   taps?: Tap[];
+  /** `taps` are on the device's boot clock (Android, from its input trace): this puts one on the host's. */
+  tapsToHost?: (t: number) => number;
   responses?: TimedResponse[];
 };
 /** A tap's response and its touch-down, host clock. */
@@ -136,7 +139,11 @@ const declares = (c: Case, metrics: readonly string[]) => declared(c, metrics).l
  * that cannot trace its frames (the iOS Simulator).
  */
 export function filmed(c: Case, device: Pick<Device, 'traceInput'>): boolean {
-  return declares(c, VISUAL) || c.launch?.visual === true || (declares(c, INTERACTION_METRICS) && !device.traceInput);
+  return (
+    declares(c, VISUAL) ||
+    c.launch?.visual === true ||
+    (declares(c, INTERACTION_METRICS) && (!device.traceInput || c.watch !== undefined))
+  );
 }
 
 function refuse(refused: Record<string, string>, metrics: readonly string[], why: string): void {
@@ -232,10 +239,9 @@ async function analyseVideo(
   action: number,
   taps?: Tap[],
   launched?: Launched,
+  toHost?: (t: number) => number,
 ): Promise<Pick<RunResult, 'video' | 'taps'>> {
   const launchCase = caseKind(c) === 'launch';
-  // The recorder writes a frame only on a change: the screen stays as its last frame until the recording stops.
-  const stoppedAt = Date.now();
   const moved = await recording.moved?.();
   const file = await recording.stop().catch((error: unknown) => {
     throw new RecorderStuck(
@@ -255,7 +261,9 @@ async function analyseVideo(
     );
     return { video: { file, first: 0, seconds, unusable: `DisplayChanged: ${moved}` } };
   }
-  const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
+  const timed = taps
+    ? await tapsOnVideo(file, recording, { taps, toHost }, bench.ignore, c.watch, values, refused)
+    : undefined;
   let events: Transition['events'] | undefined;
   if (declares(c, TRANSITION_METRICS)) {
     // Without a video clock the clip starts a second before the action, so all of it is the transition.
@@ -273,8 +281,8 @@ async function analyseVideo(
           ['visual.freeze', 'visual.jumps'],
           'NotSettled: the screen was still changing when the recording ended: hold longer, or ignore the animating region',
         );
-      const offset = (Math.max(0, from) * 1000) / VIDEO_FPS;
-      for (const e of t.events) e.at += offset;
+      const shift = (Math.max(0, from) * 1000) / VIDEO_FPS;
+      for (const e of t.events) e.at += shift;
       events = t.events;
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
@@ -301,16 +309,24 @@ async function analyseVideo(
 async function tapsOnVideo(
   file: string,
   recording: Recording,
-  stoppedAt: number,
-  taps: readonly Tap[],
+  { taps, toHost }: { taps: readonly Tap[]; toHost?: (t: number) => number },
   ignore: readonly Region[] | undefined,
+  watch: Region | undefined,
   values: RunValues,
   refused: Record<string, string>,
 ): Promise<TimedResponse[] | undefined> {
-  const startedAt = recording.startedAt;
-  if (startedAt === undefined) throw new Error('tap latency from a recording needs its start clock');
-  const { frames, times } = await decodeTimed(file);
-  const changes = screenChanges(frames, times, ignore);
+  // Taps and frames on one clock: the device's boot clock for taps from its input trace, else the host's.
+  const startedAt = toHost ? recording.deviceStartedAt : recording.startedAt;
+  if (startedAt === undefined) {
+    refuse(
+      refused,
+      INTERACTION_METRICS,
+      'NoVideoClock: the recorder wrote no frame clock to time taps on (screenrecord writes one from Android 14)',
+    );
+    return undefined;
+  }
+  const { frames, times } = await decodeTimed(file, watch);
+  const changes = screenChanges(frames, times, watch ? (ignore ?? []).map((r) => within(watch, r)) : ignore);
   return tapMetrics(
     () =>
       responses(
@@ -319,7 +335,7 @@ async function tapsOnVideo(
       ),
     values,
     refused,
-  )?.map((r, k) => Object.assign(r, { at: get(taps, k).at }));
+  )?.map((r, k) => Object.assign(r, { at: (toHost ?? ((t) => t))(get(taps, k).at) }));
 }
 
 function tapMetrics(measure: () => Response[], values: RunValues, refused: Record<string, string>) {
@@ -499,8 +515,26 @@ async function windowRun(
   const traced = await trace?.stop(ctx.trace);
   filming.trace = undefined;
   let downs: Tap[] = [];
+  // With `watch`, the trace gives each tap's touch-down and the recording its first change (Android).
+  const fromVideo = c.watch !== undefined;
+  let videoTaps: Tap[] | undefined;
+  if (traced && tracedTaps && fromVideo) {
+    // Touch-downs stay on the device's boot clock, the recording's frame clock, through the trace's own snapshot;
+    // only the window's edges, timed on the host, cross clocks.
+    const onTrace = (t: number) => t + ctx.offset + traced.realtime;
+    const onBoot = (t: number) => t - traced.boottime;
+    try {
+      videoTaps = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)).map((t) => ({
+        at: onBoot(t.at),
+        until: onBoot(t.until),
+      }));
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
+    }
+  }
   const timed =
-    traced && tracedTaps
+    traced && tracedTaps && !fromVideo
       ? tapMetrics(
           () => {
             const onTrace = (t: number) => t + ctx.offset + traced.realtime;
@@ -600,7 +634,8 @@ async function windowRun(
     threads: threads.length ? { from: threadsFrom, to: threadsTo } : undefined,
     clock: traced?.realtime,
     probe: probed?.value?.detail,
-    taps,
+    taps: taps ?? videoTaps,
+    ...(videoTaps && traced && { tapsToHost: (t: number) => t + traced.boottime - traced.realtime - ctx.offset }),
     responses: timed,
   };
 }
@@ -670,9 +705,9 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
       });
     throw error;
   }
-  const { recording, action, launched, probe, taps, responses: traced, window, threads, clock } = outcome;
+  const { recording, action, launched, probe, taps, tapsToHost, responses: traced, window, threads, clock } = outcome;
   const shot = recording
-    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps, launched)
+    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps, launched, tapsToHost)
     : undefined;
   return {
     values,

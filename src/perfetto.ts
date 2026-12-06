@@ -74,7 +74,8 @@ const PRESENT_UNKNOWN = 5;
 
 /**
  * What a trace says about taps and one app's frames, in ms of CLOCK_MONOTONIC (input events' own clock).
- * `realtime`: CLOCK_MONOTONIC minus the device's wall clock, ms, to place a host-timed moment on the trace.
+ * `realtime`: CLOCK_MONOTONIC minus the device's wall clock, ms, to place a host-timed moment on the trace;
+ * `boottime`: CLOCK_MONOTONIC minus CLOCK_BOOTTIME, ms, to place a touch on a recording's frame clock.
  * `hitches`: the app's late frames, due at their deadline, in the display's refresh period `vsync` (ms). `coverage`:
  * when every data source had started and the session stopped, the last actual (not expected) FrameTimeline event,
  * and any data the session lost, to tell a window the trace saw from one it did not.
@@ -83,6 +84,7 @@ export type InputTrace = {
   downs: number[];
   frames: Change[];
   realtime: number;
+  boottime: number;
   hitches: Late[];
   vsync?: number;
   /** Why lateness has no refresh period to count in, when it has none. */
@@ -116,8 +118,9 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
   }
   const mono = clocks.get(MONOTONIC);
   const wall = clocks.get(REALTIME);
-  if (mono === undefined || wall === undefined)
-    throw new Error('the trace has no clock snapshot with CLOCK_MONOTONIC and CLOCK_REALTIME');
+  const boot = clocks.get(BOOTTIME);
+  if (mono === undefined || wall === undefined || boot === undefined)
+    throw new Error('the trace has no clock snapshot with CLOCK_MONOTONIC, CLOCK_REALTIME and CLOCK_BOOTTIME');
   const defaults = new Map<number, number>();
   const toMs = (ts: number, clock: number) => {
     const at = clocks.get(clock);
@@ -234,6 +237,7 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     downs: downs.toSorted((a, b) => a - b),
     frames: frames.toSorted((a, b) => a.shown - b.shown),
     realtime: (mono - wall) / 1e6,
+    boottime: (mono - boot) / 1e6,
     hitches: hitches(surfaces, deadlines, slots, presents, dropped, vsync),
     vsync,
     coverage,

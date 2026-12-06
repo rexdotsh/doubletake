@@ -542,13 +542,16 @@ function device(
       clearTimeout(timer);
       if (!/^\d+$/.test(pid)) throw new Error('screenrecord did not start');
       await sleep(500);
-      const clock: { startedAt?: number; bootToHost?: number } = {};
+      const clock: { startedAt?: number; bootToHost?: number; deviceStartedAt?: number } = {};
       return {
         get startedAt() {
           return clock.startedAt;
         },
         get bootToHost() {
           return clock.bootToHost;
+        },
+        get deviceStartedAt() {
+          return clock.deviceStartedAt;
         },
         async stop() {
           await shell(`kill -INT ${pid} 2>/dev/null || true`);
@@ -562,6 +565,7 @@ function device(
           const sample = frameClock(await readFile(path));
           if (sample) {
             const offset = await clockOffset(shell);
+            clock.deviceStartedAt = sample.first - sample.realMinusBoot;
             clock.startedAt = sample.first - offset;
             clock.bootToHost = sample.realMinusBoot - offset;
           }

@@ -49,9 +49,10 @@ export function resample({ frames, times }: { frames: Uint8Array[]; times: numbe
  * the DTS, about a second early in the simulator's B-frame recordings). A timeline that has a frame without one,
  * or goes back, is refused.
  */
-export async function decodeTimed(file: string): Promise<{ frames: Uint8Array[]; times: number[] }> {
+export async function decodeTimed(file: string, crop?: Region): Promise<{ frames: Uint8Array[]; times: number[] }> {
+  const size = crop ? await videoSize(file) : undefined;
   const [frames, probe] = await Promise.all([
-    decode(file),
+    decode(file, crop && size && pixels(crop, size)),
     run(ffprobePath(), [
       '-v',
       'error',
@@ -93,8 +94,44 @@ export function ffprobePath(): string {
   return ffmpeg.endsWith('ffmpeg') ? `${ffmpeg.slice(0, -'ffmpeg'.length)}ffprobe` : 'ffprobe';
 }
 
+async function videoSize(file: string): Promise<[number, number]> {
+  const out = await run(ffprobePath(), [
+    '-v',
+    'error',
+    '-select_streams',
+    'v:0',
+    '-show_entries',
+    'stream=width,height',
+    '-of',
+    'csv=p=0',
+    file,
+  ]);
+  const [w, h] = out.stdout.trim().split(',').map(Number);
+  if (!w || !h) throw new Error(`ffprobe gave no frame size for ${file}`);
+  return [w, h];
+}
+
+/** A region (fractions) as whole pixels [x, y, w, h] inside a `width`×`height` frame, edges rounded to the nearest. */
+export function pixels([x, y, w, h]: Region, [width, height]: [number, number]): Region {
+  const x0 = Math.min(width - 1, Math.round(x * width));
+  const y0 = Math.min(height - 1, Math.round(y * height));
+  const x1 = Math.min(width, Math.round((x + w) * width));
+  const y1 = Math.min(height, Math.round((y + h) * height));
+  if (x1 <= x0 || y1 <= y0) throw new Error(`the watched region [${x}, ${y}, ${w}, ${h}] is under one pixel`);
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+/**
+ * The ffmpeg filter for the small gray frames: `crop` (whole pixels [x, y, w, h]) is cut out first, at full size,
+ * and `exact`, so 4:2:0 video does not move an odd edge onto an even row.
+ */
+export function grayFilter(crop?: Region): string {
+  const cut = crop ? `crop=${crop[2]}:${crop[3]}:${crop[0]}:${crop[1]}:exact=1,` : '';
+  return `${cut}scale=${WIDTH}:${HEIGHT},format=gray`;
+}
+
 /** Every frame, in presentation order, as small gray frames on stdout (each frame passed through, none made up). */
-function decode(file: string): Promise<Uint8Array[]> {
+function decode(file: string, crop?: Region): Promise<Uint8Array[]> {
   return new Promise((resolve, reject) => {
     const args = [
       '-hide_banner',
@@ -105,7 +142,7 @@ function decode(file: string): Promise<Uint8Array[]> {
       '-fps_mode',
       'passthrough',
       '-vf',
-      `scale=${WIDTH}:${HEIGHT},format=gray`,
+      grayFilter(crop),
       '-f',
       'rawvideo',
       '-',
@@ -128,13 +165,19 @@ function decode(file: string): Promise<Uint8Array[]> {
   });
 }
 
+/** Pixels that count: all but `ignore`. */
 export function mask(ignore: readonly Region[]): Uint8Array {
   const keep = new Uint8Array(WIDTH * HEIGHT).fill(1);
   for (const [x, y, w, h] of ignore)
-    for (let row = Math.floor(y * HEIGHT); row < Math.min(HEIGHT, Math.ceil((y + h) * HEIGHT)); row++)
-      for (let col = Math.floor(x * WIDTH); col < Math.min(WIDTH, Math.ceil((x + w) * WIDTH)); col++)
+    for (let row = Math.max(0, Math.floor(y * HEIGHT)); row < Math.min(HEIGHT, Math.ceil((y + h) * HEIGHT)); row++)
+      for (let col = Math.max(0, Math.floor(x * WIDTH)); col < Math.min(WIDTH, Math.ceil((x + w) * WIDTH)); col++)
         keep[row * WIDTH + col] = 0;
   return keep;
+}
+
+/** A screen region in the frame of `crop`, the part of the screen a cropped video shows. */
+export function within(crop: Region, [x, y, w, h]: Region): Region {
+  return [(x - crop[0]) / crop[2], (y - crop[1]) / crop[3], w / crop[2], h / crop[3]];
 }
 
 export function changed(a: Uint8Array, b: Uint8Array, keep: Uint8Array, level = LEVEL, share = SHARE): boolean {

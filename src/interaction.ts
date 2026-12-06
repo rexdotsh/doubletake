@@ -157,7 +157,8 @@ const TAP_SHARE = 0.0025;
 
 /**
  * When a recording's frames changed: each frame that differs from the last frame counted as a change (so a
- * slow fade still counts once it has moved far enough). `times` are the frames' own times, ms.
+ * slow fade still counts once it has moved far enough). `times` are the frames' own times, ms. A watched region is
+ * cropped out of the video before it is made small, so these frames are only its pixels.
  */
 export function screenChanges(
   frames: readonly Uint8Array[],
