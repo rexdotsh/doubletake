@@ -140,6 +140,7 @@ async function quiet(o: BenchOptions): Promise<void> {
   const started = Date.now();
   let said = false;
   for (;;) {
+    if (o.deadline !== undefined && Date.now() >= o.deadline) throw new Cut();
     const before = await snapshot(isDevice(o));
     await sleep(5000);
     const after = await snapshot(isDevice(o));
@@ -170,7 +171,7 @@ async function quiet(o: BenchOptions): Promise<void> {
         `waiting for the host to go quiet: other processes use ${cores.toFixed(1)} cores (${busy}), limit ${limit()}`,
       );
     said = true;
-    await sleep(10_000);
+    await sleep(Math.max(0, Math.min(10_000, (o.deadline ?? Number.POSITIVE_INFINITY) - Date.now())));
   }
 }
 
@@ -524,6 +525,12 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     .map((m) => comparisonOf(m, pairs, declared.has(m) ? 1 - 0.05 / tests : 0.95, bound, floor))
     .filter((x): x is Comparison => x !== null);
   for (const s of secondaries) {
+    if (cut) {
+      // Cut short: estimates only, exact counts included.
+      s.verdict_kind = 'untested';
+      s.decided = false;
+      continue;
+    }
     if (s.exact) continue;
     if (!declared.has(s.metric) || !primary.decided) {
       s.verdict_kind = 'untested';
@@ -540,11 +547,12 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     declared: [c.primary, ...(c.metrics ?? [])],
     ...probeOf(pairs),
     pairs: pairs.length,
-    stopped: primary.decided
-      ? stopped
-      : pairs.length < MIN_PAIRS
-        ? `${pairs.length} pairs: fewer than ${MIN_PAIRS} never decide`
-        : stopped,
+    stopped:
+      cut || primary.decided
+        ? stopped
+        : pairs.length < MIN_PAIRS
+          ? `${pairs.length} pairs: fewer than ${MIN_PAIRS} never decide`
+          : stopped,
     minutes: (Date.now() - started) / 60_000,
   };
 }
