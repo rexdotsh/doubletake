@@ -50,8 +50,9 @@ export function resample({ frames, times }: { frames: Uint8Array[]; times: numbe
  * or goes back, is refused.
  */
 export async function decodeTimed(file: string, crop?: Region): Promise<{ frames: Uint8Array[]; times: number[] }> {
+  const size = crop ? await videoSize(file) : undefined;
   const [frames, probe] = await Promise.all([
-    decode(file, crop),
+    decode(file, crop && size && pixels(crop, size)),
     run(ffprobePath(), [
       '-v',
       'error',
@@ -93,9 +94,39 @@ export function ffprobePath(): string {
   return ffmpeg.endsWith('ffmpeg') ? `${ffmpeg.slice(0, -'ffmpeg'.length)}ffprobe` : 'ffprobe';
 }
 
-/** The ffmpeg filter for the small gray frames: `crop` (fractions [x, y, w, h]) is cut out first, at full size. */
+async function videoSize(file: string): Promise<[number, number]> {
+  const out = await run(ffprobePath(), [
+    '-v',
+    'error',
+    '-select_streams',
+    'v:0',
+    '-show_entries',
+    'stream=width,height',
+    '-of',
+    'csv=p=0',
+    file,
+  ]);
+  const [w, h] = out.stdout.trim().split(',').map(Number);
+  if (!w || !h) throw new Error(`ffprobe gave no frame size for ${file}`);
+  return [w, h];
+}
+
+/** A region (fractions) as whole pixels [x, y, w, h] inside a `width`×`height` frame, edges rounded to the nearest. */
+export function pixels([x, y, w, h]: Region, [width, height]: [number, number]): Region {
+  const x0 = Math.min(width - 1, Math.round(x * width));
+  const y0 = Math.min(height - 1, Math.round(y * height));
+  const x1 = Math.min(width, Math.round((x + w) * width));
+  const y1 = Math.min(height, Math.round((y + h) * height));
+  if (x1 <= x0 || y1 <= y0) throw new Error(`the watched region [${x}, ${y}, ${w}, ${h}] is under one pixel`);
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+/**
+ * The ffmpeg filter for the small gray frames: `crop` (whole pixels [x, y, w, h]) is cut out first, at full size,
+ * and `exact`, so 4:2:0 video does not move an odd edge onto an even row.
+ */
 export function grayFilter(crop?: Region): string {
-  const cut = crop ? `crop=iw*${crop[2]}:ih*${crop[3]}:iw*${crop[0]}:ih*${crop[1]},` : '';
+  const cut = crop ? `crop=${crop[2]}:${crop[3]}:${crop[0]}:${crop[1]}:exact=1,` : '';
   return `${cut}scale=${WIDTH}:${HEIGHT},format=gray`;
 }
 

@@ -565,7 +565,7 @@ function device(
           const sample = frameClock(await readFile(path));
           if (sample) {
             const offset = await clockOffset(shell);
-            clock.deviceStartedAt = sample.first;
+            clock.deviceStartedAt = sample.first - sample.realMinusBoot;
             clock.startedAt = sample.first - offset;
             clock.bootToHost = sample.realMinusBoot - offset;
           }

@@ -50,8 +50,8 @@ type Filmed = {
   launched?: Launched;
   probe?: ProbeDetail;
   taps?: Tap[];
-  /** `taps` are on the device's wall clock, not the host's (Android, from its input trace). */
-  tapsOnDevice?: boolean;
+  /** `taps` are on the device's boot clock (Android, from its input trace): this puts one on the host's. */
+  tapsToHost?: (t: number) => number;
   responses?: TimedResponse[];
 };
 /** A tap's response and its touch-down, host clock. */
@@ -239,7 +239,7 @@ async function analyseVideo(
   action: number,
   taps?: Tap[],
   launched?: Launched,
-  { onDevice, offset }: { onDevice: boolean; offset: number } = { onDevice: false, offset: 0 },
+  toHost?: (t: number) => number,
 ): Promise<Pick<RunResult, 'video' | 'taps'>> {
   const launchCase = caseKind(c) === 'launch';
   const moved = await recording.moved?.();
@@ -262,7 +262,7 @@ async function analyseVideo(
     return { video: { file, first: 0, seconds, unusable: `DisplayChanged: ${moved}` } };
   }
   const timed = taps
-    ? await tapsOnVideo(file, recording, { taps, onDevice, offset }, bench.ignore, c.watch, values, refused)
+    ? await tapsOnVideo(file, recording, { taps, toHost }, bench.ignore, c.watch, values, refused)
     : undefined;
   let events: Transition['events'] | undefined;
   if (declares(c, TRANSITION_METRICS)) {
@@ -309,14 +309,14 @@ async function analyseVideo(
 async function tapsOnVideo(
   file: string,
   recording: Recording,
-  { taps, onDevice, offset }: { taps: readonly Tap[]; onDevice: boolean; offset: number },
+  { taps, toHost }: { taps: readonly Tap[]; toHost?: (t: number) => number },
   ignore: readonly Region[] | undefined,
   watch: Region | undefined,
   values: RunValues,
   refused: Record<string, string>,
 ): Promise<TimedResponse[] | undefined> {
-  // Taps and frames on one clock: the device's for taps from its input trace, else the host's.
-  const startedAt = onDevice ? recording.deviceStartedAt : recording.startedAt;
+  // Taps and frames on one clock: the device's boot clock for taps from its input trace, else the host's.
+  const startedAt = toHost ? recording.deviceStartedAt : recording.startedAt;
   if (startedAt === undefined) {
     refuse(
       refused,
@@ -335,7 +335,7 @@ async function tapsOnVideo(
       ),
     values,
     refused,
-  )?.map((r, k) => Object.assign(r, { at: get(taps, k).at - (onDevice ? offset : 0) }));
+  )?.map((r, k) => Object.assign(r, { at: (toHost ?? ((t) => t))(get(taps, k).at) }));
 }
 
 function tapMetrics(measure: () => Response[], values: RunValues, refused: Record<string, string>) {
@@ -519,14 +519,14 @@ async function windowRun(
   const fromVideo = c.watch !== undefined;
   let videoTaps: Tap[] | undefined;
   if (traced && tracedTaps && fromVideo) {
-    // Touch-downs stay on the device's clock (its wall clock, as the recording's frames are); only the window's
-    // edges, timed on the host, cross clocks.
+    // Touch-downs stay on the device's boot clock, the recording's frame clock, through the trace's own snapshot;
+    // only the window's edges, timed on the host, cross clocks.
     const onTrace = (t: number) => t + ctx.offset + traced.realtime;
-    const onWall = (t: number) => t - traced.realtime;
+    const onBoot = (t: number) => t - traced.boottime;
     try {
       videoTaps = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)).map((t) => ({
-        at: onWall(t.at),
-        until: onWall(t.until),
+        at: onBoot(t.at),
+        until: onBoot(t.until),
       }));
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
@@ -635,7 +635,7 @@ async function windowRun(
     clock: traced?.realtime,
     probe: probed?.value?.detail,
     taps: taps ?? videoTaps,
-    ...(videoTaps && { tapsOnDevice: true }),
+    ...(videoTaps && traced && { tapsToHost: (t: number) => t + traced.boottime - traced.realtime - ctx.offset }),
     responses: timed,
   };
 }
@@ -705,12 +705,9 @@ export async function runOnce(ctx: RunContext): Promise<RunResult> {
       });
     throw error;
   }
-  const { recording, action, launched, probe, taps, tapsOnDevice, responses: traced, window, threads, clock } = outcome;
+  const { recording, action, launched, probe, taps, tapsToHost, responses: traced, window, threads, clock } = outcome;
   const shot = recording
-    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps, launched, {
-        onDevice: tapsOnDevice === true,
-        offset: ctx.offset,
-      })
+    ? await analyseVideo(recording, values, refused, ctx.bench, ctx.case, action, taps, launched, tapsToHost)
     : undefined;
   return {
     values,

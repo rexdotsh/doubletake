@@ -18,6 +18,7 @@ import {
   ffmpegPath,
   ffprobePath,
   grayFilter,
+  pixels,
   presentationTimes,
   resample,
   within,
@@ -182,7 +183,10 @@ test('a slow fade counts as a change once it has moved far enough, not on every 
 
 test('a watched region is cut out of the full-size video before it is made small, so no pixel outside it counts', () => {
   // Scaling first would average pixels across the region's edge into the region's small pixels.
-  expect(grayFilter([0, 0.9, 1, 0.1])).toBe('crop=iw*1:ih*0.1:iw*0:ih*0.9,scale=72:156,format=gray');
+  expect(grayFilter([0, 1404, 720, 156])).toBe('crop=720:156:0:1404:exact=1,scale=72:156,format=gray');
+  // Whole, in-bounds pixels: an odd edge stays odd; a region past the edge is cut at it.
+  expect(pixels([0, 781 / 1560, 1, 20 / 1560], [720, 1560])).toEqual([0, 781, 720, 20]);
+  expect(pixels([0.5, 0.9, 0.6, 0.2], [720, 1560])).toEqual([360, 1404, 360, 156]);
   expect(grayFilter()).toBe('scale=72:156,format=gray');
   // An ignored region, given on the whole screen, lands in the cut-out's own frame.
   expect(within([0, 0.5, 1, 0.5], [0.5, 0.75, 0.25, 0.25])).toEqual([0.5, 0.5, 0.25, 0.5]);
@@ -266,6 +270,8 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
     { begun: 1150, shown: 1170, unverified: true },
   ]);
   expect(got.realtime).toBe(-WALL);
+  // Boot time runs 5 s ahead of monotonic here (5 s suspended): a touch on the recording's frame clock.
+  expect(got.boottime).toBe(-5000);
   expect(() => parseInputTrace(new Uint8Array(packet(int(8, 1))), 42)).toThrow('clock snapshot');
 });
 
@@ -430,6 +436,32 @@ test.skipIf(!tools)('a change just outside the watched region never times a tap;
     if (made.status !== 0) return;
     const { frames, times } = await decodeTimed(file, [0, 0.5, 1, 0.5]);
     expect(screenChanges(frames, times).map((c) => Math.round(c.shown))).toEqual([667]);
+    // A one-row line on row 780, watched from odd row 781 (20 rows): a crop rounded down to an even row takes it in.
+    const line = join(dir, 'line.mp4');
+    const drawn = spawnSync(ffmpegPath(), [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=black:size=720x1560:rate=30',
+      '-frames:v',
+      '20',
+      '-vf',
+      "drawbox=y=780:h=1:w=720:c=white:t=fill:enable='gte(n,10)'",
+      '-c:v',
+      'libx264',
+      '-qp',
+      '0',
+      '-pix_fmt',
+      'yuv420p',
+      line,
+    ]);
+    if (drawn.status !== 0) return;
+    const outside = await decodeTimed(line, [0, 781 / 1560, 1, 20 / 1560]);
+    expect(screenChanges(outside.frames, outside.times)).toEqual([]);
+    const inside = await decodeTimed(line, [0, 780 / 1560, 1, 20 / 1560]);
+    expect(screenChanges(inside.frames, inside.times).map((c) => Math.round(c.shown))).toEqual([333]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
