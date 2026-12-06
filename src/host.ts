@@ -143,10 +143,29 @@ type Top = { name: string; cores: number }[];
  * Other processes' CPU over a block, in cores: the mean and the busiest 5-second stretch, each with the three
  * programs (by executable name) that used the most in it.
  */
-export type Others = { mean: number; busiest: number; top: Top; busiestTop: Top };
+/** `busiestExcess`: the busiest 5 s of load above the steady baseline (`setSteady`), when one is set. */
+export type Others = { mean: number; busiest: number; top: Top; busiestTop: Top; busiestExcess?: number };
 
 /** One sampling interval: its length, other processes' cores, and CPU ms per program. */
-export type Interval = { ms: number; cores: number; programs?: ReadonlyMap<string, number> };
+export type Interval = { ms: number; cores: number; programs?: ReadonlyMap<string, number>; excess?: number };
+
+/** The steady load of other programs measured at the experiment's start, in cores per program (DOUBLETAKE_BUSY_BASELINE). */
+let steady: ReadonlyMap<string, number> | undefined;
+export const setSteady = (load: ReadonlyMap<string, number> | undefined) => {
+  steady = load;
+};
+export const steadyLoad = () => steady;
+
+/**
+ * Other programs' cores above their steady baseline: each program's use up to its own baseline is steady (an idle
+ * emulator, a system service); anything above it, and any program new since, counts.
+ */
+export function excessCores(cores: number, programs: ReadonlyMap<string, number> | undefined, ms: number): number {
+  if (!steady || !programs) return cores;
+  let ok = 0;
+  for (const [name, base] of steady) ok += Math.min(programs.get(name) ?? 0, base * ms);
+  return Math.max(0, cores - ok / ms);
+}
 
 /** The file name of an executable's path: `/a/b c/qemu-system-aarch64` gives `qemu-system-aarch64`. */
 export const programOf = (path: string) => path.split('/').pop() ?? '';
@@ -166,7 +185,9 @@ export function watchOthers(isDevice: (command: string, pid: number) => boolean)
       const next = await snapshot(isDevice);
       const programs = new Map<string, number>();
       addByProgram(previous, next, programs);
-      intervals.push({ ms: next.at - previous.at, cores: coresBetween(previous, next), programs });
+      const ms = next.at - previous.at;
+      const cores = coresBetween(previous, next);
+      intervals.push({ ms, cores, programs, ...(steady && { excess: excessCores(cores, programs, ms) }) });
       previous = next;
     }
   })().catch((error: unknown) => {
@@ -209,6 +230,12 @@ export function summarize(intervals: readonly Interval[]): Others {
     busiest: window.cores,
     top: topOf(intervals),
     busiestTop: topOf(intervals.slice(window.from, window.to)),
+    ...(intervals.some((i) => i.excess !== undefined) && {
+      busiestExcess: busiestWindow(
+        intervals.map((i) => ({ ...i, cores: i.excess ?? i.cores })),
+        5000,
+      ).cores,
+    }),
   };
 }
 
