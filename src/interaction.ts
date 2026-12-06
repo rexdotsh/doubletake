@@ -26,6 +26,28 @@ export type Input = { start?: number; done?: number };
 /** A tap to time: its touch-down, and where its answer must have shown by (the next action, or the window's end). */
 export type Tap = { at: number; until: number };
 
+/** A step between taps that may change the screen: how many taps were sent before it, and when it began. */
+export type Move = { after: number; at: number };
+
+/**
+ * Each tap answered only before the first step that followed it in the run (tied by order, not by time; `at`
+ * put on the taps' clock by `clock`). A step whose start reads at or before its tap's touch-down leaves that tap
+ * no window it can be told from, so the tap metrics are refused.
+ */
+export function bounded(taps: readonly Tap[], moves: readonly Move[], clock = (t: number) => t): Tap[] {
+  return taps.map((t, k) => {
+    const move = moves.find((m) => m.after === k + 1);
+    if (!move) return t;
+    const at = clock(move.at);
+    if (at <= t.at)
+      throw new Refusal(
+        'StepBeforeTouch',
+        `the step after tap ${k + 1} began before the tap's touch-down was seen: leave a sleep after the tap`,
+      );
+    return { at: t.at, until: Math.min(t.until, at) };
+  });
+}
+
 /** Nearest rank: always one of the measured values, never an interpolation past the slowest. */
 export function percentile(values: readonly number[], p: number): number {
   const sorted = values.toSorted((a, b) => a - b);
@@ -40,7 +62,7 @@ export function percentile(values: readonly number[], p: number): number {
 export function responses(taps: readonly Tap[], changes: readonly Change[]): Response[] {
   return taps.map(({ at: tap, until }, k) => {
     const unverified = changes.filter((c) => c.unverified && c.begun >= tap && c.begun < until);
-    const inWindow = changes.filter((c) => !c.unverified && c.begun >= tap && c.shown > tap && c.shown <= until);
+    const inWindow = changes.filter((c) => !c.unverified && c.begun >= tap && c.shown > tap && c.shown < until);
     const [head] = inWindow;
     // An unconfirmed frame presents no earlier than it began: one begun before the first confirmed present could
     // have been the answer.

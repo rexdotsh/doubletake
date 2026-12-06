@@ -120,3 +120,11 @@ test('watch narrows tap timing to a region, and only for a case that times taps'
   );
   expect(() => validate({ cases: { a: { ...tapCase, watch: [0, 0.9, 1] } } })).toThrow();
 });
+
+test('a tap case may reset between taps with steps that do not touch: open and shell, untimed', () => {
+  const run = [{ repeat: [{ tap: [0.5, 0.9] }, { sleep: '1s' }, { shell: 'true' }, { open: 'app://home' }], times: 3 }];
+  expect(validate({ cases: { a: { run, primary: 'interaction.p50' } } }).cases.a?.run).toHaveLength(1);
+  expect(() =>
+    validate({ cases: { a: { run: [{ tap: [0.5, 0.9] }, { scroll: 'down' }], primary: 'interaction.p50' } } }),
+  ).toThrow(/runs only taps, sleeps, waits, opens and shell steps \(found scroll\)/);
+});

@@ -9,6 +9,8 @@ import {
   percentile,
   responses,
   screenChanges,
+  type Move,
+  bounded,
   tapDowns,
   touchDowns,
 } from '../src/interaction.ts';
@@ -208,6 +210,11 @@ const msg = (field: number, ...body: number[][]) => {
   const bytes = body.flat();
   return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
 };
+const f32 = (field: number, v: number) => {
+  const b = Buffer.alloc(4);
+  b.writeFloatLE(v);
+  return [...varint(field * 8 + 5), ...b];
+};
 const str = (field: number, s: string) => msg(field, [...Buffer.from(s)]);
 const packet = (...body: number[][]) => msg(1, ...body);
 /** BOOTTIME, 5 s ahead of MONOTONIC: input events carry MONOTONIC times, frame packets BOOTTIME. */
@@ -216,10 +223,13 @@ const boot = (ms: number) => (ms + 5000) * 1e6;
 const WALL = 1_800_000_000_000;
 
 test('a Perfetto trace gives touch-downs and the app’s presented frames, in CLOCK_MONOTONIC ms', () => {
-  const motion = (wrapper: 'old' | 'new', action: number, ms: number) => {
-    const event = msg(1, int(2, ms * 1e6), int(3, 0x1002), int(4, action));
+  const motion = (wrapper: 'old' | 'new', action: number, ms: number, id = ms, device = 3, xy = [540, 291]) => {
+    const axis = (n: number, v: number) => msg(1, int(1, n), f32(2, v));
+    const pointer = msg(9, axis(0, xy[0] ?? 0), axis(1, xy[1] ?? 0));
+    const event = msg(1, int(1, id), int(2, ms * 1e6), int(3, 0x1002), int(4, action), int(5, device), pointer);
     return wrapper === 'old' ? packet(msg(106, event)) : packet(msg(112, msg(5, event)));
   };
+  const dispatch = (id: number) => packet(msg(112, msg(5, msg(5, int(1, id), int(3, 281)))));
   // A surface frame ends when its buffer is ready; its display frame (by token) ends at the present.
   const frame = (cookie: number, pid: number, startMs: number, readyMs: number, token: number, present = 1) => [
     packet(
@@ -240,6 +250,17 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
       motion('new', 0, 1000),
       motion('new', 1, 1010),
       motion('old', 0, 1500),
+      dispatch(1500),
+      // With an overlay up, the same touch logged again: its own id, never dispatched, position withheld. One tap.
+      motion('old', 0, 1500, 7, 3, [0, 0]),
+      // Two at one time where neither reached a window: both kept, for the taps' count to refuse.
+      motion('old', 0, 1700, 9),
+      motion('old', 0, 1700, 10),
+      // Same time, one dispatched, but another device (or another position): not shown to be one touch, kept.
+      motion('old', 0, 1800),
+      dispatch(1800),
+      motion('old', 0, 1800, 11, 4, [0, 0]),
+      motion('old', 0, 1800, 12, 3, [100, 291]),
       motion('old', 2, 1550),
       motion('old', 1, 1600),
       ...frame(1, 42, 1020, 1030, 500),
@@ -259,7 +280,18 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
     ].flat(),
   );
   const got = parseInputTrace(trace, 42);
-  expect(got.downs).toEqual([1000, 1500]);
+  expect(got.downs).toEqual([1000, 1500, 1700, 1700, 1800, 1800, 1800]);
+  // So a run with one tap there is refused, not timed from either.
+  expect(
+    refusal(() =>
+      tapDowns(
+        got.downs.filter((t) => t === 1800),
+        taps([1790, 1810]),
+        1700,
+        1900,
+      ),
+    ),
+  ).toBe('InputMismatch');
   // Frames 3 and 5 were dropped (never shown). Frame 6's display frame is missing and frame 7's present is
   // unknown: both are unverified.
   expect(got.frames).toEqual([
@@ -293,15 +325,10 @@ test('tap metrics need a run that taps, and p95 needs 20 taps', () => {
   expect(() => validate({ cases: { t: { run: [{ scroll: 'down' }], primary: 'interaction.p50' } } })).toThrow(
     'run taps',
   );
-  for (const other of [
-    { swipe: { from: [0.5, 0.8], to: [0.5, 0.2] } },
-    { open: 'app://b' },
-    { shell: 'true' },
-    'launch',
-  ])
+  for (const other of [{ swipe: { from: [0.5, 0.8], to: [0.5, 0.2] } }, { maestro: 'flow.yaml' }, 'launch'])
     expect(() =>
       validate({ cases: { t: { run: [{ repeat: [tap, other], times: 2 }], primary: 'interaction.p50' } } }),
-    ).toThrow('runs only taps, sleeps and waits');
+    ).toThrow('runs only taps, sleeps, waits, opens and shell steps');
 });
 
 test('a timed window records each tap with when its command began and returned', async () => {
@@ -347,6 +374,18 @@ test('a timed window records each tap with when its command began and returned',
     { start: 1, done: 2 },
     { start: 1, done: 2 },
   ]);
+  // A reset between taps: its start bounds the tap before it, and it can address the device.
+  const moves: Move[] = [];
+  const before = Date.now();
+  await runSteps([{ tap: [0.5, 0.5] }, { shell: 'test "$DOUBLETAKE_DEVICE" = sim' }, { tap: [0.5, 0.5] }], {
+    ...state,
+    inputs: [],
+    moves,
+  });
+  expect(moves).toHaveLength(1);
+  // Tied to the tap before it by order: one tap had been sent.
+  expect(moves[0]?.after).toBe(1);
+  expect(moves[0]?.at).toBeGreaterThanOrEqual(before);
 });
 
 test('frame times are each frame’s own PTS, refused when one is missing or goes back', () => {
@@ -474,4 +513,30 @@ test("a recording's open, timed at its frames' presentation times, answers at on
   const tap = { at: 17_577, until: 17_577 + 2683 };
   const pts = [17_615, 17_632, 17_648, 17_682, 17_735, 17_878, 17_895, 17_905, 18_048, 18_732, 18_747];
   expect(responses([tap], at(...pts))).toEqual([{ first: 38, settle: 471 }]);
+});
+
+test('a tap is answered only before the step after it, tied by order; a step read before its touch refuses', () => {
+  const sent = [
+    { at: 100, until: 2100 },
+    { at: 2100, until: 4000 },
+  ];
+  // A back key (a shell step) after the first tap, at 1100 on the host; the taps' clock is the host's plus 5.
+  expect(bounded(sent, [{ after: 1, at: 1095 }], (t) => t + 5)).toEqual([
+    { at: 100, until: 1100 },
+    { at: 2100, until: 4000 },
+  ]);
+  expect(bounded(sent, [])).toEqual(sent);
+  // By order, not time: a step after the second tap never bounds the first.
+  expect(bounded(sent, [{ after: 2, at: 3000 }])).toEqual([
+    { at: 100, until: 2100 },
+    { at: 2100, until: 3000 },
+  ]);
+  // A step whose start reads at or before its tap's touch-down (clocks apart): refused, not timed.
+  expect(refusal(() => bounded(sent, [{ after: 1, at: 100 }]))).toBe('StepBeforeTouch');
+});
+
+test('a change at the cutoff itself does not answer the tap before it', () => {
+  const tap = { at: 0, until: 100 };
+  expect(refusal(() => responses([tap], [{ begun: 100, shown: 100 }]))).toBe('NoResponse');
+  expect(responses([tap], [{ begun: 99, shown: 99 }])[0]?.first).toBe(99);
 });

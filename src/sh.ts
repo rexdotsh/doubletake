@@ -6,10 +6,11 @@ export type Result = { code: number; stdout: string; stderr: string };
 export function run(
   cmd: string,
   args: readonly string[],
-  options: { check?: boolean; timeout?: number; input?: string; cwd?: string } = {},
+  options: { check?: boolean; timeout?: number; input?: string; cwd?: string; env?: Record<string, string> } = {},
 ): Promise<Result> {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { cwd: options.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+    const env = options.env ? { ...process.env, ...options.env } : undefined;
+    const child = spawn(cmd, args, { cwd: options.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk: Buffer) => (stdout += chunk.toString()));

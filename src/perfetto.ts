@@ -127,7 +127,8 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     if (at === undefined) throw new Error(`the trace times a packet with clock ${clock}, which its snapshot lacks`);
     return (ts - at + mono) / 1e6;
   };
-  const downs: number[] = [];
+  const downs: Down[] = [];
+  const dispatched = new Set<number>();
   // Open frames by cookie: an app's surface frames (start, display frame token, own token), its expected surface
   // frames (own token) and every actual and expected display frame (token).
   type Surface = { begun: number; token: number; unknown: boolean; surface?: number };
@@ -161,6 +162,9 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     if (input) {
       const event = message(input);
       const motion = one(event, 1)?.bytes ?? one(event, 2)?.bytes;
+      const dispatch = one(event, 5)?.bytes;
+      const sent = dispatch && one(message(dispatch), 1)?.v;
+      if (sent !== undefined) dispatched.add(sent);
       if (motion) {
         const m = message(motion);
         const time = one(m, 2)?.v;
@@ -169,7 +173,7 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
           ((one(m, 3)?.v ?? 0) & SOURCE_TOUCHSCREEN) === SOURCE_TOUCHSCREEN &&
           time !== undefined
         )
-          downs.push(time / 1e6);
+          downs.push({ t: time / 1e6, id: one(m, 1)?.v, device: one(m, 5)?.v, display: one(m, 6)?.v, at: position(m) });
       }
     }
     if (ts === undefined) continue;
@@ -234,7 +238,7 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     return unknown || present.unknown ? [{ begun, shown: present.t, unverified: true }] : [{ begun, shown: present.t }];
   });
   return {
-    downs: downs.toSorted((a, b) => a - b),
+    downs: oneEach(downs, dispatched),
     frames: frames.toSorted((a, b) => a.shown - b.shown),
     realtime: (mono - wall) / 1e6,
     boottime: (mono - boot) / 1e6,
@@ -292,6 +296,51 @@ function hitches(
     const missed = Math.max(0, Math.round((slot.begun - due.end + present.t - slot.end) / vsync));
     return missed > 0 ? [{ t: due.end, missed, late: missed * vsync }] : [];
   });
+}
+
+type Down = { t: number; id?: number; device?: number; display?: number; at?: [number, number] };
+
+/** The first pointer's x and y (axes 0 and 1, floats) of an AndroidMotionEvent. */
+function position(m: Map<number, Field[]>): [number, number] | undefined {
+  const pointer = one(m, 9)?.bytes;
+  if (!pointer) return undefined;
+  const axes = new Map(
+    (message(pointer).get(1) ?? []).flatMap((f) => {
+      const a = f.bytes && message(f.bytes);
+      return a ? [[one(a, 1)?.v ?? 0, float(one(a, 2)?.v ?? 0)] as const] : [];
+    }),
+  );
+  const [x, y] = [axes.get(0), axes.get(1)];
+  return x === undefined || y === undefined ? undefined : [x, y];
+}
+
+function float(bits: number): number {
+  const view = new DataView(new ArrayBuffer(4));
+  view.setUint32(0, bits, true);
+  return view.getFloat32(0, true);
+}
+
+/**
+ * Touch-down times, one per touch. With an overlay up (a system panel), Android logs a second ACTION_DOWN for the
+ * same touch, with its own id, that no window was dispatched, its position withheld (0, 0). It is dropped only when
+ * the trace shows it is the same touch: a dispatched twin with the same event time, device and display, at the same
+ * position or none. Any other duplicate is kept, for the taps' count to refuse.
+ */
+function oneEach(downs: readonly Down[], dispatched: ReadonlySet<number>): number[] {
+  const reached = (d: Down) => d.id !== undefined && dispatched.has(d.id);
+  const twin = (d: Down, o: Down) =>
+    o !== d &&
+    reached(o) &&
+    o.t === d.t &&
+    d.device !== undefined &&
+    o.device === d.device &&
+    o.display === d.display &&
+    d.at !== undefined &&
+    ((d.at[0] === 0 && d.at[1] === 0) || (d.at[0] === o.at?.[0] && d.at[1] === o.at[1]));
+  return downs
+    .filter((d) => reached(d) || !downs.some((o) => twin(d, o)))
+    .map((d) => d.t)
+    .toSorted((a, b) => a - b);
 }
 
 /** The AndroidInputEvent of a packet: its own field before Android 16, inside winscope_extensions after. */

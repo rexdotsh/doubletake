@@ -3,7 +3,7 @@ import type { Step } from './bench.ts';
 import { ms } from './bench.ts';
 import type { Action, Device, Launched, LogTap } from './device.ts';
 import type { SdkEvent } from './events.ts';
-import type { Input } from './interaction.ts';
+import type { Input, Move } from './interaction.ts';
 import { maestro } from './maestro.ts';
 import { run, sleep } from './sh.ts';
 
@@ -21,8 +21,10 @@ export type FlowState = {
   launched?: Launched;
   /** The bench's `alerts`: system prompt buttons input taps first. */
   alerts?: readonly string[];
-  /** Set for a timed window that measures taps (which holds only taps): each one sent, in order. */
+  /** Set for a timed window that measures taps: each one sent, in order. */
   inputs?: Input[];
+  /** With `inputs`: when each step between taps that may change the screen (`open`, `shell`) began, host clock. */
+  moves?: Move[];
   /** Inside a measured window: input takes no path whose own cost differs between runs (Android: no Maestro). */
   timed?: boolean;
   /** A launch here is timed by `launch.visual`, which needs its verified process start. */
@@ -78,8 +80,10 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
     await flush();
     if (step === 'launch') await launch(state);
     else if (step === 'terminate') await state.device.terminate(state.appId);
-    else if ('open' in step) await act(() => state.device.openUrl(step.open));
-    else if ('wait' in step) {
+    else if ('open' in step) {
+      state.moves?.push({ after: state.inputs?.length ?? 0, at: Date.now() });
+      await act(() => state.device.openUrl(step.open));
+    } else if ('wait' in step) {
       const name = step.wait.slice('mark:'.length);
       const pid = state.launched?.pid;
       const match = (e: SdkEvent) =>
@@ -90,8 +94,11 @@ export async function runSteps(steps: readonly Step[], state: FlowState): Promis
       state.consumed.add(await state.tap.waitFor(match, state.since, step.timeout ? ms(step.timeout) : 30_000));
     } else if ('sleep' in step) await sleep(ms(step.sleep));
     else if ('maestro' in step) await act(() => maestro(state.device.id, resolve(state.dir, step.maestro), step.env));
-    else if ('shell' in step) await act(() => run('sh', ['-c', step.shell], { cwd: state.dir }));
-    else if ('repeat' in step) for (let i = 0; i < step.times; i++) await runSteps(step.repeat, state);
+    else if ('shell' in step) {
+      state.moves?.push({ after: state.inputs?.length ?? 0, at: Date.now() });
+      // The device's serial or udid, so a step can address it (`adb -s "$DOUBLETAKE_DEVICE" shell input keyevent 4`).
+      await act(() => run('sh', ['-c', step.shell], { cwd: state.dir, env: { DOUBLETAKE_DEVICE: state.device.id } }));
+    } else if ('repeat' in step) for (let i = 0; i < step.times; i++) await runSteps(step.repeat, state);
   }
   await flush();
 }

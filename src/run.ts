@@ -10,9 +10,11 @@ import { THREAD_METRICS, threadCpu } from './threads.ts';
 import {
   INTERACTION_METRICS,
   type Input,
+  type Move,
   type Response,
   type Tap,
   interactionValues,
+  bounded,
   responses,
   screenChanges,
   tapDowns,
@@ -486,7 +488,8 @@ async function windowRun(
   const threadsFrom = Date.now();
   const threadsBefore = threads.length ? await device.threads(pid) : [];
   const inputs: Input[] = [];
-  if (tapping) state.inputs = inputs;
+  const moves: Move[] = [];
+  if (tapping) Object.assign(state, { inputs, moves });
   const probe = ctx.probe ? await probeCall(() => ctx.probe?.begin(), refused) : undefined;
   // A counter's snapshot is taken somewhere inside its adb call: time it at the call's midpoint.
   const resetAt = Date.now();
@@ -500,7 +503,7 @@ async function windowRun(
   if (c.idle) await sleep(ms(c.idle));
   else await runSteps(c.run ?? [], state).finally(() => (state.timed = false));
   const end = Date.now();
-  state.inputs = undefined;
+  Object.assign(state, { inputs: undefined, moves: undefined });
   await ctx.profile?.stop(state);
   const cpu = (await device.cpuMs(pid)) - cpuBefore;
   // Frame counters keep counting: read them at the window's end, before the padding, drain and memory.
@@ -524,10 +527,11 @@ async function windowRun(
     const onTrace = (t: number) => t + ctx.offset + traced.realtime;
     const onBoot = (t: number) => t - traced.boottime;
     try {
-      videoTaps = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)).map((t) => ({
+      const onScreen = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)).map((t) => ({
         at: onBoot(t.at),
         until: onBoot(t.until),
       }));
+      videoTaps = bounded(onScreen, moves, (t) => onBoot(onTrace(t)));
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
@@ -538,7 +542,7 @@ async function windowRun(
       ? tapMetrics(
           () => {
             const onTrace = (t: number) => t + ctx.offset + traced.realtime;
-            downs = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end));
+            downs = bounded(tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)), moves, onTrace);
             return responses(downs, traced.frames);
           },
           values,
@@ -617,10 +621,13 @@ async function windowRun(
       e.kind === 'touch' && e.t >= start + ctx.offset ? [e.t - ctx.offset] : [],
     );
     try {
-      taps = touchDowns(
-        touches.toSorted((a, b) => a - b),
-        inputs,
-        end,
+      taps = bounded(
+        touchDowns(
+          touches.toSorted((a, b) => a - b),
+          inputs,
+          end,
+        ),
+        moves,
       );
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
