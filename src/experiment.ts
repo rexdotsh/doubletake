@@ -2,7 +2,7 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Bench, Case } from './bench.ts';
-import { caseKind, pct } from './bench.ts';
+import { caseKind, ms as msOf, pct } from './bench.ts';
 import type { Device } from './device.ts';
 import { Refusal } from './device.ts';
 import { isCount, metricInfo } from './metrics.ts';
@@ -53,6 +53,8 @@ export type BenchOptions = {
   deadline?: number;
   /** A pair's typical length so far (ms), for the deadline. */
   pairMs?: number;
+  /** Pause time already added back to the deadline (DOUBLETAKE_PAUSE_CREDIT). */
+  credited?: number;
   /** Set when the host's lock queue asked the bench to stop (`DOUBLETAKE_BETWEEN_PAIRS` exit 3): nothing more starts. */
   stoppedBy?: string;
 };
@@ -279,9 +281,30 @@ async function hostPause(o: BenchOptions): Promise<number> {
     o.stoppedBy ??= 'deadline';
     return STOP;
   }
-  const ms = await betweenPairs(o.log, Math.min(BETWEEN_MAX_MS, left), left < BETWEEN_MAX_MS);
+  // A pause may also use the credit left (DOUBLETAKE_PAUSE_CREDIT): it's given back once the pause ends.
+  const room = left + creditLeft(o);
+  const started = Date.now();
+  const ms = await betweenPairs(o.log, Math.min(BETWEEN_MAX_MS, room), room < BETWEEN_MAX_MS);
+  credit(o, ms === STOP ? Date.now() - started : ms);
   if (ms === STOP) o.stoppedBy ??= wouldOverrun(o, 0) ? 'deadline' : "the host's lock queue stopped the bench";
   return ms;
+}
+
+const creditLeft = (o: Pick<BenchOptions, 'credited'>) => {
+  const budget = process.env.DOUBLETAKE_PAUSE_CREDIT;
+  return budget ? Math.max(0, msOf(budget) - (o.credited ?? 0)) : 0;
+};
+
+/**
+ * DOUBLETAKE_PAUSE_CREDIT=<duration>: time the bench spent paused for the host's other work (a lock queue's builds,
+ * a wait for its slot) moves the deadline out, up to this much in all, so pauses don't eat the bench's own time.
+ * The caller's outer timeout must leave that room.
+ */
+export function credit(o: Pick<BenchOptions, 'deadline' | 'credited'>, ms: number): void {
+  if (o.deadline === undefined || ms <= 0) return;
+  const add = Math.min(ms, creditLeft(o));
+  o.credited = (o.credited ?? 0) + add;
+  o.deadline += add;
 }
 
 async function paused(o: BenchOptions, name: string, before: number): Promise<number> {
