@@ -241,6 +241,8 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
       motion('new', 0, 1000),
       motion('new', 1, 1010),
       motion('old', 0, 1500),
+      // The same touch-down dispatched to a second window (an overlay): one tap.
+      motion('old', 0, 1500),
       motion('old', 2, 1550),
       motion('old', 1, 1600),
       ...frame(1, 42, 1020, 1030, 500),

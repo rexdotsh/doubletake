@@ -234,7 +234,9 @@ export function parseInputTrace(trace: Uint8Array, pid: number, vsync?: number):
     return unknown || present.unknown ? [{ begun, shown: present.t, unverified: true }] : [{ begun, shown: present.t }];
   });
   return {
-    downs: downs.toSorted((a, b) => a - b),
+    // One touch dispatched to two windows (the app and an overlay watching outside touches) is logged twice, with
+    // the same event time.
+    downs: [...new Set(downs)].toSorted((a, b) => a - b),
     frames: frames.toSorted((a, b) => a.shown - b.shown),
     realtime: (mono - wall) / 1e6,
     boottime: (mono - boot) / 1e6,
