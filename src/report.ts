@@ -91,6 +91,7 @@ export function summary(e: Experiment): string {
     lines.push('');
   }
   for (const r of e.refused_cases ?? []) lines.push(`${r.case}  refused (${r.validator}): ${r.message}`, '');
+  for (const r of e.incomplete ?? []) lines.push(`${r.case}  incomplete: ${r.reason}`, '');
   for (const w of e.warnings) lines.push(`! ${w}`);
   for (const c of e.checks) {
     lines.push(`${c.case} (check, one run)`);
@@ -137,6 +138,7 @@ export function card(e: Experiment): string {
   const lead = [
     ...e.series.map((s) => `**${s.case}**: ${headline(s)} (${s.primary.metric})`),
     ...(e.refused_cases ?? []).map((r) => `**${r.case}**: refused (${r.validator})`),
+    ...(e.incomplete ?? []).map((r) => `**${r.case}**: incomplete`),
   ].join(' · ');
   const refused = e.series.flatMap((s) =>
     Object.entries(s.refused)
@@ -170,6 +172,7 @@ export function card(e: Experiment): string {
     '- ★ is the primary, declared before the run. Declared secondaries get words only after it decided, at a Bonferroni level (95% across them); `·` is descriptive (95%).',
     ...(refused.length ? [`- Not measured: ${refused.join(', ')}.`] : []),
     ...(e.refused_cases ?? []).map((r) => `- ${r.case} refused (${r.validator}): ${r.message}.`),
+    ...(e.incomplete ?? []).map((r) => `- ${r.case} incomplete: ${r.reason}.`),
     ...e.warnings.map((w) => `- Warning: ${w}.`),
     '',
     '</details>',
