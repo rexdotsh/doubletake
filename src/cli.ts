@@ -79,6 +79,8 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
                           profiles: speed-profile (default: the profiles ART has at compile time, such as an installed baseline profile),
                           verify (no AOT code), speed (all AOT), or none (left as installed)
   --queue <duration>      how long the whole bench may wait for a quiet host (default 30m), then exit 4
+  --deadline <duration>   bench: finish within this from the start: no pair, case, profile or film starts that
+                          would end past it, and the verdict comes from the pairs done (e.g. 25m under a 30-min lock)
   --fail-on-regression    exit 6 when a primary is worse (CI)
   --json                  print the experiment record (look, query, progress: JSON too)
   --detach                bench and check: start in the background, print the experiment id (see progress)
@@ -103,6 +105,7 @@ type Flags = {
   id?: string;
   video?: string;
   queue?: string;
+  deadline?: string;
   compile?: string;
   'side-by-side'?: boolean;
   quick?: boolean;
@@ -141,6 +144,7 @@ const OPTIONS = {
   id: { type: 'string' },
   video: { type: 'string' },
   queue: { type: 'string' },
+  deadline: { type: 'string' },
   compile: { type: 'string' },
   'side-by-side': { type: 'boolean' },
   quick: { type: 'boolean' },
@@ -251,7 +255,19 @@ async function remote(command: 'bench' | 'check', file: string, ssh: string, fla
       .map((s) => basename((s ?? '').replace(/^host:/, '')).replace(/\.(app|apk)\/?$/, ''))
       .join(',');
   const passthrough = (
-    ['pairs', 'runs', 'warmup', 'device', 'video', 'queue', 'compile', 'profile-pairs', 'why', 'metro'] as const
+    [
+      'pairs',
+      'runs',
+      'warmup',
+      'device',
+      'video',
+      'queue',
+      'deadline',
+      'compile',
+      'profile-pairs',
+      'why',
+      'metro',
+    ] as const
   ).flatMap((k) => {
     const v = flags[k];
     return v ? [`--${k}`, v] : [];
@@ -411,7 +427,15 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     throw new Error(`--video ${flags.video}: no such case (${cases.join(', ')})`);
   const done =
     command === 'bench'
-      ? await runBench({ ...common, base, pairs, warmup, video: flags.video, autoProfile })
+      ? await runBench({
+          ...common,
+          base,
+          pairs,
+          warmup,
+          video: flags.video,
+          autoProfile,
+          ...(flags.deadline && { deadline: Date.now() + ms(flags.deadline) }),
+        })
       : await runCheck(common);
   out(flags.json ? JSON.stringify(done, null, 2) : summary(done));
   if (done.checks.some((c) => c.refused[loaded.cases[c.case]?.primary ?? '']) || done.refused_cases?.length)

@@ -49,7 +49,27 @@ export type BenchOptions = {
   profile?: ProfileSettings;
   /** `--why auto`: profiled blocks after the pairs for the cases whose primary decided a direction. */
   autoProfile?: ProfileSettings;
+  /** `--deadline`: when (epoch ms) the experiment must be done; no pair, case, profile or film starts past it. */
+  deadline?: number;
+  /** A pair's typical length so far (ms), for the deadline. */
+  pairMs?: number;
 };
+
+/**
+ * Between the planned looks a series stops early only on a decision at this level (a Haybittle–Peto boundary), and
+ * only at a few pair counts (`earlyLook`), so the false-verdict rate grows by at most about 0.5 points.
+ */
+const EARLY_LEVEL = 0.999;
+
+/** The extra looks: from MIN_PAIRS to the first planned look, and with fixed pairs the planned looks under it too. */
+export function earlyLook(n: number, pairs: number | 'auto'): boolean {
+  if (n < MIN_PAIRS || n === pairs || (pairs === 'auto' && (LOOKS as readonly number[]).includes(n))) return false;
+  return n < get(LOOKS, 0) || (pairs !== 'auto' && n < pairs && (LOOKS as readonly number[]).includes(n));
+}
+
+/** Whether work expected to take `ms` more would end past the deadline. */
+const wouldOverrun = (o: Pick<BenchOptions, 'deadline'>, ms: number) =>
+  o.deadline !== undefined && Date.now() + ms > o.deadline;
 
 function caseOf(bench: Bench, name: string): Case {
   const c = bench.cases[name];
@@ -380,9 +400,18 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
   await block(o, name, c, o.base, 'warm');
   await block(o, name, c, o.head, 'warm');
   const nextBaseFirst = pairOrder();
+  const lengths: number[] = [];
+  const atDeadline = () => {
+    if (!lengths.length || !wouldOverrun(o, median(lengths))) return false;
+    stopped = `deadline at ${pairs.length} pairs`;
+    o.log(`${name}: the next pair would end past the deadline; the verdict comes from ${pairs.length} pairs`);
+    return true;
+  };
 
   for (let i = 0; i < maxPairs; i++) {
+    if (atDeadline()) break;
     const pause = i > 0 && (await paused(o, name, i + 1)) >= REWARM_MS;
+    if (pause && atDeadline()) break;
     const baseFirst = nextBaseFirst(pause);
     if (pause) {
       // Other work ran on the host: both sides start the next pair from the same fresh state again, in its order.
@@ -392,8 +421,11 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
       await block(o, name, c, get(warm, 1), `warm${i}`);
     }
     const order = baseFirst ? [o.base, o.head] : [o.head, o.base];
+    const pairStarted = Date.now();
     const first = await block(o, name, c, get(order, 0), `p${i}`);
     const second = await block(o, name, c, get(order, 1), `p${i}`);
+    lengths.push(Date.now() - pairStarted);
+    o.pairMs = median(lengths);
     const pair: [Block, Block] = baseFirst ? [first, second] : [second, first];
     pairs.push(pair);
     const refusal = pair[0].refused[c.primary] ?? pair[1].refused[c.primary];
@@ -403,7 +435,16 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     o.log(
       `${name}: pair ${i + 1}  base ${fmt(b)}  head ${fmt(h)}  ${b && h ? `${h >= b ? '+' : ''}${(((h - b) / b) * 100).toFixed(1)}%` : ''}`,
     );
-    if (!isLook(pairs.length, o)) continue;
+    if (!isLook(pairs.length, o)) {
+      // Between looks, only a decision at 99.9% stops the series: a clear result needn't wait for the next look.
+      const early = earlyLook(pairs.length, o.pairs) ? comparisonOf(c.primary, pairs, EARLY_LEVEL, bound, floor) : null;
+      if (early?.decided) {
+        primary = early;
+        stopped = `decided early at ${pairs.length} pairs (99.9%)`;
+        break;
+      }
+      continue;
+    }
     primary = comparisonOf(c.primary, pairs, level, bound, floor);
     if (!primary) continue;
     if (primary.decided) {
@@ -537,6 +578,12 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   await o.device.prepare();
   if (o.base.appId !== o.head.appId) await Promise.all([install(o, o.base), install(o, o.head)].map((p) => p));
   for (const name of o.pairs === 0 && o.profile ? [] : o.cases) {
+    // A case that couldn't reach its first possible verdict (warm-ups and MIN_PAIRS pairs) before the deadline.
+    if (o.pairMs !== undefined && wouldOverrun(o, o.pairMs * (MIN_PAIRS + 1))) {
+      o.experiment.warnings.push(`deadline: ${name} not run`);
+      o.log(`${name}: not run (it couldn't finish before the deadline)`);
+      continue;
+    }
     try {
       o.experiment.series.push(await series(o, name));
     } catch (error) {
@@ -553,13 +600,25 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     await compile(o, v);
     await quiet(o);
   };
-  if (o.profile && o.cases.some((c) => !o.experiment.refused_cases?.some((r) => r.case === c)))
-    await betweenPairs(o.log);
-  await profiles(o, [o.base, o.head], prepare);
+  // Profiles and the film are extras: none starts if it would end past the deadline (a profiled pair takes about
+  // a timed pair).
+  const room = (pairs: number) => !wouldOverrun(o, (o.pairMs ?? 0) * pairs);
+  const profilePairs = (o.profile ?? o.autoProfile)?.pairs ?? 0;
+  let profile = o.profile;
+  if (profile && !room(profilePairs * o.cases.length)) {
+    o.log('profiles: skipped (they would end past the deadline)');
+    o.experiment.warnings.push('deadline: profiles skipped');
+    profile = undefined;
+  }
+  if (profile && o.cases.some((c) => !o.experiment.refused_cases?.some((r) => r.case === c))) await betweenPairs(o.log);
+  await profiles({ ...o, profile }, [o.base, o.head], prepare);
   const directed = o.experiment.series.filter(
     (s) => s.primary.verdict_kind === 'better' || s.primary.verdict_kind === 'worse',
   );
-  if (o.autoProfile && directed.length) {
+  if (o.autoProfile && directed.length && !room(profilePairs * directed.length)) {
+    o.log('why: skipped (it would end past the deadline); `--profile --pairs 0` profiles in a run of its own');
+    o.experiment.warnings.push('deadline: why profiles skipped');
+  } else if (o.autoProfile && directed.length) {
     o.log(`why: profiling ${directed.map((s) => s.case).join(', ')} (its primary moved; --why off skips this)`);
     await betweenPairs(o.log);
     try {
@@ -577,7 +636,10 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   o.experiment.decided = !o.experiment.refused_cases?.length && o.experiment.series.every((s) => s.primary.decided);
   if (o.video && o.experiment.refused_cases?.some((r) => r.case === o.video))
     o.log(`${o.video}: refused, so not filmed`);
-  else if (o.video) {
+  else if (o.video && !room(1)) {
+    o.log(`${o.video}: not filmed (it would end past the deadline)`);
+    o.experiment.warnings.push('deadline: film skipped');
+  } else if (o.video) {
     await betweenPairs(o.log);
     o.log(`${o.video}: filming one block per side`);
     const name = o.video;
