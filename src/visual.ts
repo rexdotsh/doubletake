@@ -128,13 +128,18 @@ function decode(file: string): Promise<Uint8Array[]> {
   });
 }
 
-export function mask(ignore: readonly Region[]): Uint8Array {
-  const keep = new Uint8Array(WIDTH * HEIGHT).fill(1);
-  for (const [x, y, w, h] of ignore)
-    for (let row = Math.floor(y * HEIGHT); row < Math.min(HEIGHT, Math.ceil((y + h) * HEIGHT)); row++)
-      for (let col = Math.floor(x * WIDTH); col < Math.min(WIDTH, Math.ceil((x + w) * WIDTH)); col++)
-        keep[row * WIDTH + col] = 0;
+/** Pixels that count: all but `ignore`, or only those inside `only` (still less `ignore`). */
+export function mask(ignore: readonly Region[], only?: Region): Uint8Array {
+  const keep = new Uint8Array(WIDTH * HEIGHT).fill(only ? 0 : 1);
+  if (only) paint(keep, only, 1);
+  for (const r of ignore) paint(keep, r, 0);
   return keep;
+}
+
+function paint(keep: Uint8Array, [x, y, w, h]: Region, value: 0 | 1): void {
+  for (let row = Math.floor(y * HEIGHT); row < Math.min(HEIGHT, Math.ceil((y + h) * HEIGHT)); row++)
+    for (let col = Math.floor(x * WIDTH); col < Math.min(WIDTH, Math.ceil((x + w) * WIDTH)); col++)
+      keep[row * WIDTH + col] = value;
 }
 
 export function changed(a: Uint8Array, b: Uint8Array, keep: Uint8Array, level = LEVEL, share = SHARE): boolean {

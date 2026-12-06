@@ -172,6 +172,20 @@ test('a slow fade counts as a change once it has moved far enough, not on every 
   expect(changes.map((c) => c.shown)).toEqual([50, 83]);
 });
 
+test('with a watched region, only a change inside it times the tap, its share of the region alone', () => {
+  const W = 72 * 156;
+  const base = new Uint8Array(W).fill(50);
+  // A clock ticking in the top rows (outside the region) at 16 ms; the tapped box (rows 100–119) changes at 50 ms.
+  const ticked = Uint8Array.from(base, (v, i) => (i < 72 * 4 ? 200 : v));
+  const boxed = Uint8Array.from(ticked, (v, i) => (i >= 72 * 100 && i < 72 * 120 ? 0 : v));
+  const frames = [base, ticked, ticked, boxed];
+  expect(screenChanges(frames, [0, 16, 33, 50]).map((c) => c.shown)).toEqual([16, 50]);
+  expect(screenChanges(frames, [0, 16, 33, 50], [], [0, 100 / 156, 1, 20 / 156]).map((c) => c.shown)).toEqual([50]);
+  // A small change is a large share of a small region: 4 of its 20 rows.
+  const corner = Uint8Array.from(base, (v, i) => (i >= 72 * 100 && i < 72 * 104 ? 0 : v));
+  expect(screenChanges([base, corner], [0, 16], [], [0, 100 / 156, 1, 20 / 156]).map((c) => c.shown)).toEqual([16]);
+});
+
 // A minimal protobuf writer for synthetic traces.
 const varint = (n: number): number[] => {
   const out: number[] = [];

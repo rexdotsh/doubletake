@@ -136,7 +136,11 @@ const declares = (c: Case, metrics: readonly string[]) => declared(c, metrics).l
  * that cannot trace its frames (the iOS Simulator).
  */
 export function filmed(c: Case, device: Pick<Device, 'traceInput'>): boolean {
-  return declares(c, VISUAL) || c.launch?.visual === true || (declares(c, INTERACTION_METRICS) && !device.traceInput);
+  return (
+    declares(c, VISUAL) ||
+    c.launch?.visual === true ||
+    (declares(c, INTERACTION_METRICS) && (!device.traceInput || c.watch !== undefined))
+  );
 }
 
 function refuse(refused: Record<string, string>, metrics: readonly string[], why: string): void {
@@ -255,7 +259,9 @@ async function analyseVideo(
     );
     return { video: { file, first: 0, seconds, unusable: `DisplayChanged: ${moved}` } };
   }
-  const timed = taps ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, values, refused) : undefined;
+  const timed = taps
+    ? await tapsOnVideo(file, recording, stoppedAt, taps, bench.ignore, c.watch, values, refused)
+    : undefined;
   let events: Transition['events'] | undefined;
   if (declares(c, TRANSITION_METRICS)) {
     // Without a video clock the clip starts a second before the action, so all of it is the transition.
@@ -304,13 +310,21 @@ async function tapsOnVideo(
   stoppedAt: number,
   taps: readonly Tap[],
   ignore: readonly Region[] | undefined,
+  watch: Region | undefined,
   values: RunValues,
   refused: Record<string, string>,
 ): Promise<TimedResponse[] | undefined> {
   const startedAt = recording.startedAt;
-  if (startedAt === undefined) throw new Error('tap latency from a recording needs its start clock');
+  if (startedAt === undefined) {
+    refuse(
+      refused,
+      INTERACTION_METRICS,
+      'NoVideoClock: the recorder wrote no frame clock to time taps on (screenrecord writes one from Android 14)',
+    );
+    return undefined;
+  }
   const { frames, times } = await decodeTimed(file);
-  const changes = screenChanges(frames, times, ignore);
+  const changes = screenChanges(frames, times, ignore, watch);
   return tapMetrics(
     () =>
       responses(
@@ -499,8 +513,24 @@ async function windowRun(
   const traced = await trace?.stop(ctx.trace);
   filming.trace = undefined;
   let downs: Tap[] = [];
+  // With `watch`, the trace gives each tap's touch-down and the recording its first change (Android).
+  const fromVideo = c.watch !== undefined;
+  let videoTaps: Tap[] | undefined;
+  if (traced && tracedTaps && fromVideo) {
+    const onTrace = (t: number) => t + ctx.offset + traced.realtime;
+    const onHost = (t: number) => t - traced.realtime - ctx.offset;
+    try {
+      videoTaps = tapDowns(traced.downs, inputs, onTrace(start), onTrace(end)).map((t) => ({
+        at: onHost(t.at),
+        until: onHost(t.until),
+      }));
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
+    }
+  }
   const timed =
-    traced && tracedTaps
+    traced && tracedTaps && !fromVideo
       ? tapMetrics(
           () => {
             const onTrace = (t: number) => t + ctx.offset + traced.realtime;
@@ -600,7 +630,7 @@ async function windowRun(
     threads: threads.length ? { from: threadsFrom, to: threadsTo } : undefined,
     clock: traced?.realtime,
     probe: probed?.value?.detail,
-    taps,
+    taps: taps ?? videoTaps,
     responses: timed,
   };
 }
