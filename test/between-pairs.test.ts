@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { betweenPairs, pairOrder } from '../src/experiment.ts';
+import { STOP, betweenPairs, pairOrder } from '../src/experiment.ts';
 
 const before = process.env.DOUBLETAKE_BETWEEN_PAIRS;
 afterEach(() => {
@@ -20,9 +20,9 @@ test('the command runs, its output is logged, and its time is returned', async (
 });
 
 test('a failing command ends the bench', async () => {
-  process.env.DOUBLETAKE_BETWEEN_PAIRS = 'echo lock lost >&2; exit 3';
+  process.env.DOUBLETAKE_BETWEEN_PAIRS = 'echo lock lost >&2; exit 4';
   const error: unknown = await betweenPairs(() => undefined).catch((e: unknown) => e);
-  expect(String(error)).toContain('DOUBLETAKE_BETWEEN_PAIRS exited 3: lock lost');
+  expect(String(error)).toContain('DOUBLETAKE_BETWEEN_PAIRS exited 4: lock lost');
 });
 
 test('ordinary pairs and pairs after a pause each alternate, whatever the cadence', () => {
@@ -66,4 +66,9 @@ test('a hook that outlives the deadline is killed with its children', async () =
   const error: unknown = await betweenPairs(() => undefined, 300).catch((e: unknown) => e);
   expect(String(error)).toContain('still blocked');
   expect(Date.now() - t).toBeLessThan(5000);
+});
+
+test('exit 3 asks the bench to stop', async () => {
+  process.env.DOUBLETAKE_BETWEEN_PAIRS = 'echo stopping; exit 3';
+  expect(await betweenPairs(() => undefined)).toBe(STOP);
 });

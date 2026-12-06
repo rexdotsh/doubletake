@@ -59,6 +59,8 @@ export type Experiment = {
   };
   decided: boolean;
   series: Series[];
+  /** Cases not run or cut short before they had pairs to compare (`--deadline`, the host's lock queue). */
+  incomplete?: { case: string; reason: string }[];
   /** Cases refused as a whole (a busy host): the experiment went on with the next case. */
   refused_cases?: { case: string; validator: string; message: string }[];
   checks: Check[];
