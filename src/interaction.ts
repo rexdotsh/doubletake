@@ -26,6 +26,11 @@ export type Input = { start?: number; done?: number };
 /** A tap to time: its touch-down, and where its answer must have shown by (the next action, or the window's end). */
 export type Tap = { at: number; until: number };
 
+/** Each tap answered no later than the first step after it that may change the screen (`moves`, sorted, its clock). */
+export function bounded(taps: readonly Tap[], moves: readonly number[]): Tap[] {
+  return taps.map((t) => ({ at: t.at, until: Math.min(t.until, moves.find((m) => m > t.at) ?? t.until) }));
+}
+
 /** Nearest rank: always one of the measured values, never an interpolation past the slowest. */
 export function percentile(values: readonly number[], p: number): number {
   const sorted = values.toSorted((a, b) => a - b);

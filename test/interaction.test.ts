@@ -9,6 +9,7 @@ import {
   percentile,
   responses,
   screenChanges,
+  bounded,
   tapDowns,
   touchDowns,
 } from '../src/interaction.ts';
@@ -293,15 +294,10 @@ test('tap metrics need a run that taps, and p95 needs 20 taps', () => {
   expect(() => validate({ cases: { t: { run: [{ scroll: 'down' }], primary: 'interaction.p50' } } })).toThrow(
     'run taps',
   );
-  for (const other of [
-    { swipe: { from: [0.5, 0.8], to: [0.5, 0.2] } },
-    { open: 'app://b' },
-    { shell: 'true' },
-    'launch',
-  ])
+  for (const other of [{ swipe: { from: [0.5, 0.8], to: [0.5, 0.2] } }, { maestro: 'flow.yaml' }, 'launch'])
     expect(() =>
       validate({ cases: { t: { run: [{ repeat: [tap, other], times: 2 }], primary: 'interaction.p50' } } }),
-    ).toThrow('runs only taps, sleeps and waits');
+    ).toThrow('runs only taps, sleeps, waits, opens and shell steps');
 });
 
 test('a timed window records each tap with when its command began and returned', async () => {
@@ -347,6 +343,16 @@ test('a timed window records each tap with when its command began and returned',
     { start: 1, done: 2 },
     { start: 1, done: 2 },
   ]);
+  // A reset between taps: its start bounds the tap before it, and it can address the device.
+  const moves: number[] = [];
+  const before = Date.now();
+  await runSteps([{ tap: [0.5, 0.5] }, { shell: 'test "$DOUBLETAKE_DEVICE" = sim' }, { tap: [0.5, 0.5] }], {
+    ...state,
+    inputs: [],
+    moves,
+  });
+  expect(moves).toHaveLength(1);
+  expect(moves[0]).toBeGreaterThanOrEqual(before);
 });
 
 test('frame times are each frame’s own PTS, refused when one is missing or goes back', () => {
@@ -474,4 +480,17 @@ test("a recording's open, timed at its frames' presentation times, answers at on
   const tap = { at: 17_577, until: 17_577 + 2683 };
   const pts = [17_615, 17_632, 17_648, 17_682, 17_735, 17_878, 17_895, 17_905, 18_048, 18_732, 18_747];
   expect(responses([tap], at(...pts))).toEqual([{ first: 38, settle: 471 }]);
+});
+
+test('a tap is answered no later than the next step that may change the screen', () => {
+  const sent = [
+    { at: 100, until: 2100 },
+    { at: 2100, until: 4000 },
+  ];
+  // A back key (a shell step) at 1100 after the first tap; nothing between the second tap and the end.
+  expect(bounded(sent, [1100])).toEqual([
+    { at: 100, until: 1100 },
+    { at: 2100, until: 4000 },
+  ]);
+  expect(bounded(sent, [])).toEqual(sent);
 });
