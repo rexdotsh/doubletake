@@ -65,6 +65,8 @@ export type Experiment = {
   refused_cases?: { case: string; validator: string; message: string }[];
   checks: Check[];
   warnings: string[];
+  /** DOUBLETAKE_BUSY_BASELINE: the steady processes' load at the start (credited), all other load then, the limit above it. */
+  steady_load?: { cores: number; total: number; limit: number };
   /** Pauses for other work on the host (`DOUBLETAKE_BETWEEN_PAIRS`) of 10 s or more: the case, the pair after, how long. */
   pauses?: { case: string; before_pair: number; s: number }[];
   video?: string;

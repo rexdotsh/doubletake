@@ -118,16 +118,22 @@ const SAME_START_MS = 2000;
 function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number, boolean][] {
   return [...b.procs].map(([pid, now]) => {
     const before = a.procs.get(pid);
-    if (before === undefined || Math.abs(before.start - now.start) > SAME_START_MS)
-      return [now, now.cpu, !!now.background];
     // Exempt only while background at both reads: a demoted or promoted process counts its delta.
-    const bg = !!now.background && !!before.background;
-    if (now.cpu >= before.cpu) return [now, now.cpu - before.cpu, bg];
-    // A counter that went back (macOS sums live and exited threads apart, so a thread exiting between reads dips it)
-    // is a new process only when it can be one: started around the window and no more CPU than time since; else 0.
-    const fresh = now.start >= a.at - SAME_START_MS && now.cpu <= b.at - now.start;
-    return [now, fresh ? now.cpu : 0, bg];
+    const bg = !!now.background && (before === undefined || !samePid(before, now) || !!before.background);
+    return [now, usedBy(before, now, a.at, b.at), bg];
   });
+}
+
+const samePid = (before: Pick<Seen, 'start'>, now: Pick<Seen, 'start'>) =>
+  Math.abs(before.start - now.start) <= SAME_START_MS;
+
+/** One process's CPU between two snapshots taken at `aAt` and `bAt`, ms (see `used`). */
+function usedBy(before: Seen | undefined, now: Seen, aAt: number, bAt: number): number {
+  if (before === undefined || !samePid(before, now)) return now.cpu;
+  if (now.cpu >= before.cpu) return now.cpu - before.cpu;
+  // A counter that went back (macOS sums live and exited threads apart, so a thread exiting between reads dips it)
+  // is a new process only when it can be one: started around the window and no more CPU than time since; else 0.
+  return now.start >= aAt - SAME_START_MS && now.cpu <= bAt - now.start ? now.cpu : 0;
 }
 
 /** Cores the other processes used between two snapshots (see `used`). */
@@ -143,10 +149,29 @@ type Top = { name: string; cores: number }[];
  * Other processes' CPU over a block, in cores: the mean and the busiest 5-second stretch, each with the three
  * programs (by executable name) that used the most in it.
  */
-export type Others = { mean: number; busiest: number; top: Top; busiestTop: Top };
+/**
+ * With a steady baseline (`setSteady`): `busiestAll`, the busiest 5 s of every other process (the hard cap), and
+ * `busiestExcess`, of load above the baseline, with the programs above it in that window.
+ */
+export type Others = {
+  mean: number;
+  busiest: number;
+  top: Top;
+  busiestTop: Top;
+  busiestAll?: number;
+  busiestExcess?: number;
+  excessTop?: Top;
+};
 
 /** One sampling interval: its length, other processes' cores, and CPU ms per program. */
-export type Interval = { ms: number; cores: number; programs?: ReadonlyMap<string, number> };
+export type Interval = {
+  ms: number;
+  cores: number;
+  programs?: ReadonlyMap<string, number>;
+  all?: number;
+  excess?: number;
+  abovePrograms?: ReadonlyMap<string, number>;
+};
 
 /** The file name of an executable's path: `/a/b c/qemu-system-aarch64` gives `qemu-system-aarch64`. */
 export const programOf = (path: string) => path.split('/').pop() ?? '';
@@ -154,6 +179,66 @@ export const programOf = (path: string) => path.split('/').pop() ?? '';
 /** CPU ms per program between two snapshots, added into `into`. */
 export function addByProgram(a: CpuSnapshot, b: CpuSnapshot, into: Map<string, number>): void {
   for (const [proc, ms, bg] of used(a, b)) if (ms && !bg) into.set(proc.name, (into.get(proc.name) ?? 0) + ms);
+}
+
+/**
+ * Steady background programs (DOUBLETAKE_BUSY_BASELINE): emulators and macOS services. Only these, and only the
+ * processes running when the baseline was measured, get credit for their load; a build or bundler never does.
+ */
+const STEADY =
+  /^(qemu-system-.*|PerfPowerServices|dasd|launchd|kernel_task|WindowServer|mds|mds_stores|mdworker.*|logd|syslogd|distnoted|cfprefsd|trustd|powerd|symptomsd|runningboardd|coreduetd|biomed|spindump|ReportCrash)$/;
+
+/** Each steady process's baseline in cores, by pid, with its start (a pid reused later is another process). */
+type Steady = ReadonlyMap<number, { start: number; cores: number }>;
+let steady: Steady | undefined;
+export const setSteady = (load: Steady | undefined) => {
+  steady = load;
+};
+
+/** The steady processes' load between two snapshots, in cores by pid and start: the baseline to credit. */
+export function steadyBetween(a: CpuSnapshot, b: CpuSnapshot): Map<number, { start: number; cores: number }> {
+  const ms = Math.max(1, b.at - a.at);
+  const load = new Map<number, { start: number; cores: number }>();
+  for (const [pid, seen] of b.procs) {
+    const before = a.procs.get(pid);
+    // Only foreground steady processes earn credit: a background one's CPU isn't counted, so it mustn't pay for others.
+    if (!before || !samePid(before, seen) || !STEADY.test(seen.name) || seen.background || before.background) continue;
+    load.set(pid, { start: seen.start, cores: Math.max(0, seen.cpu - before.cpu) / ms });
+  }
+  return load;
+}
+
+/**
+ * One interval's load in cores: `cores` as counted for the busy limit (background QoS left out when ignored), `all`
+ * every other process (the hard cap), and with a baseline `excess`: `cores` less each steady process's use up to
+ * its own baseline, with the programs that made it up.
+ */
+export function loadOf(a: CpuSnapshot, b: CpuSnapshot): Interval {
+  const ms = Math.max(1, b.at - a.at);
+  const programs = new Map<string, number>();
+  const above = new Map<string, number>();
+  let counted = 0;
+  let all = 0;
+  let credit = 0;
+  for (const [pid, now] of b.procs) {
+    const before = a.procs.get(pid);
+    const cpu = usedBy(before, now, a.at, b.at);
+    all += cpu;
+    if (now.background && (before === undefined || !samePid(before, now) || before.background)) continue;
+    counted += cpu;
+    programs.set(now.name, (programs.get(now.name) ?? 0) + cpu);
+    const base = steady?.get(pid);
+    const ok = base === undefined || !samePid(base, now) ? 0 : Math.min(cpu, base.cores * ms);
+    credit += ok;
+    if (cpu > ok) above.set(now.name, (above.get(now.name) ?? 0) + cpu - ok);
+  }
+  return {
+    ms,
+    cores: counted / ms,
+    all: all / ms,
+    programs,
+    ...(steady && { excess: (counted - credit) / ms, abovePrograms: above }),
+  };
 }
 
 export function watchOthers(isDevice: (command: string, pid: number) => boolean): { stop(): Promise<Others> } {
@@ -164,9 +249,7 @@ export function watchOthers(isDevice: (command: string, pid: number) => boolean)
     while (state.running) {
       await sleep(1000);
       const next = await snapshot(isDevice);
-      const programs = new Map<string, number>();
-      addByProgram(previous, next, programs);
-      intervals.push({ ms: next.at - previous.at, cores: coresBetween(previous, next), programs });
+      intervals.push(loadOf(previous, next));
       previous = next;
     }
   })().catch((error: unknown) => {
@@ -209,6 +292,26 @@ export function summarize(intervals: readonly Interval[]): Others {
     busiest: window.cores,
     top: topOf(intervals),
     busiestTop: topOf(intervals.slice(window.from, window.to)),
+    ...excessOf(intervals),
+  };
+}
+
+/** The baseline fields of `Others`, over the same 5-second windows as `busiest`. */
+function excessOf(intervals: readonly Interval[]): Pick<Others, 'busiestAll' | 'busiestExcess' | 'excessTop'> {
+  if (!intervals.some((i) => i.excess !== undefined)) return {};
+  const excess = busiestWindow(
+    intervals.map((i) => ({ ...i, cores: i.excess ?? i.cores })),
+    5000,
+  );
+  return {
+    busiestAll: busiestWindow(
+      intervals.map((i) => ({ ...i, cores: i.all ?? i.cores })),
+      5000,
+    ).cores,
+    busiestExcess: excess.cores,
+    excessTop: topOf(
+      intervals.slice(excess.from, excess.to).map((i) => ({ ms: i.ms, cores: i.cores, programs: i.abovePrograms })),
+    ),
   };
 }
 
