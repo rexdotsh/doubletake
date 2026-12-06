@@ -210,6 +210,11 @@ const msg = (field: number, ...body: number[][]) => {
   const bytes = body.flat();
   return [...varint(field * 8 + 2), ...varint(bytes.length), ...bytes];
 };
+const f32 = (field: number, v: number) => {
+  const b = Buffer.alloc(4);
+  b.writeFloatLE(v);
+  return [...varint(field * 8 + 5), ...b];
+};
 const str = (field: number, s: string) => msg(field, [...Buffer.from(s)]);
 const packet = (...body: number[][]) => msg(1, ...body);
 /** BOOTTIME, 5 s ahead of MONOTONIC: input events carry MONOTONIC times, frame packets BOOTTIME. */
@@ -218,8 +223,10 @@ const boot = (ms: number) => (ms + 5000) * 1e6;
 const WALL = 1_800_000_000_000;
 
 test('a Perfetto trace gives touch-downs and the app’s presented frames, in CLOCK_MONOTONIC ms', () => {
-  const motion = (wrapper: 'old' | 'new', action: number, ms: number, id = ms) => {
-    const event = msg(1, int(1, id), int(2, ms * 1e6), int(3, 0x1002), int(4, action));
+  const motion = (wrapper: 'old' | 'new', action: number, ms: number, id = ms, device = 3, xy = [540, 291]) => {
+    const axis = (n: number, v: number) => msg(1, int(1, n), f32(2, v));
+    const pointer = msg(9, axis(0, xy[0] ?? 0), axis(1, xy[1] ?? 0));
+    const event = msg(1, int(1, id), int(2, ms * 1e6), int(3, 0x1002), int(4, action), int(5, device), pointer);
     return wrapper === 'old' ? packet(msg(106, event)) : packet(msg(112, msg(5, event)));
   };
   const dispatch = (id: number) => packet(msg(112, msg(5, msg(5, int(1, id), int(3, 281)))));
@@ -244,11 +251,16 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
       motion('new', 1, 1010),
       motion('old', 0, 1500),
       dispatch(1500),
-      // With an overlay up, a second motion event at the same time, its own id, never dispatched: one tap.
-      motion('old', 0, 1500, 7),
+      // With an overlay up, the same touch logged again: its own id, never dispatched, position withheld. One tap.
+      motion('old', 0, 1500, 7, 3, [0, 0]),
       // Two at one time where neither reached a window: both kept, for the taps' count to refuse.
       motion('old', 0, 1700, 9),
       motion('old', 0, 1700, 10),
+      // Same time, one dispatched, but another device (or another position): not shown to be one touch, kept.
+      motion('old', 0, 1800),
+      dispatch(1800),
+      motion('old', 0, 1800, 11, 4, [0, 0]),
+      motion('old', 0, 1800, 12, 3, [100, 291]),
       motion('old', 2, 1550),
       motion('old', 1, 1600),
       ...frame(1, 42, 1020, 1030, 500),
@@ -268,7 +280,18 @@ test('a Perfetto trace gives touch-downs and the app’s presented frames, in CL
     ].flat(),
   );
   const got = parseInputTrace(trace, 42);
-  expect(got.downs).toEqual([1000, 1500, 1700, 1700]);
+  expect(got.downs).toEqual([1000, 1500, 1700, 1700, 1800, 1800, 1800]);
+  // So a run with one tap there is refused, not timed from either.
+  expect(
+    refusal(() =>
+      tapDowns(
+        got.downs.filter((t) => t === 1800),
+        taps([1790, 1810]),
+        1700,
+        1900,
+      ),
+    ),
+  ).toBe('InputMismatch');
   // Frames 3 and 5 were dropped (never shown). Frame 6's display frame is missing and frame 7's present is
   // unknown: both are unverified.
   expect(got.frames).toEqual([

@@ -531,7 +531,7 @@ async function windowRun(
         at: onBoot(t.at),
         until: onBoot(t.until),
       }));
-      videoTaps = bounded(onScreen, moves, (t) => t + ctx.offset);
+      videoTaps = bounded(onScreen, moves, (t) => onBoot(onTrace(t)));
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       refuse(refused, INTERACTION_METRICS, `${error.validator}: ${error.message}`);
