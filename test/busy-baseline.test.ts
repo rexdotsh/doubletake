@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import { cpus } from 'node:os';
 import { baselineLimit, tooBusy } from '../src/experiment.ts';
-import { excessCores, setSteady } from '../src/host.ts';
+import { type CpuSnapshot, loadOf, setSteady, steadyBetween, summarize } from '../src/host.ts';
 
 const saved = { base: process.env.DOUBLETAKE_BUSY_BASELINE, limit: process.env.DOUBLETAKE_BUSY_LIMIT };
 afterEach(() => {
@@ -14,34 +14,48 @@ afterEach(() => {
     else process.env[k] = v;
 });
 
-test('steady programs count only above their baseline; new programs count whole', () => {
-  setSteady(
-    new Map([
-      ['qemu', 3],
-      ['dasd', 1],
-    ]),
-  );
-  // 1 s: qemu used 3.6 cores, dasd 0.5, node 2: only qemu's 0.6 above its baseline and node count.
-  const programs = new Map([
-    ['qemu', 3600],
-    ['dasd', 500],
-    ['node', 2000],
-  ]);
-  expect(excessCores(6.1, programs, 1000)).toBeCloseTo(2.6);
-  setSteady(undefined);
-  expect(excessCores(6.1, programs, 1000)).toBe(6.1);
+const snap = (at: number, procs: [number, string, number][]): CpuSnapshot => ({
+  at,
+  procs: new Map(procs.map(([pid, name, cpu]) => [pid, { start: 100_000, cpu, name }])),
 });
 
-test('with a baseline, a narrow total passes and a big new load or the hard cap refuses', () => {
+test('only steady programs running at the baseline get credit, each up to its own baseline', () => {
+  const a = snap(0, [
+    [7, 'qemu-system-aarch64', 0],
+    [8, 'dasd', 0],
+    [9, 'node', 0],
+  ]);
+  const b = snap(10_000, [
+    [7, 'qemu-system-aarch64', 30_000],
+    [8, 'dasd', 10_000],
+    [9, 'node', 20_000],
+  ]);
+  const base = steadyBetween(a, b);
+  expect([...base.values()]).toEqual([3, 1]); // the emulator and the service; never node
+  setSteady(base);
+  // A second later the emulator uses 3.6 cores, dasd 0.5, node 2, and a new node 5: 0.6 + 2 + 5 count.
+  const c = snap(11_000, [
+    [7, 'qemu-system-aarch64', 33_600],
+    [8, 'dasd', 10_500],
+    [9, 'node', 22_000],
+    [10, 'node', 5000],
+  ]);
+  const load = loadOf(b, c);
+  expect(load.cores).toBeCloseTo(11.1);
+  expect(load.excess).toBeCloseTo(7.6);
+  const others = summarize(Array.from({ length: 5 }, () => load));
+  expect(others.busiestExcess).toBeCloseTo(7.6);
+  expect(others.excessTop?.[0]?.name).toBe('node');
+});
+
+test('with a baseline: load above it or the hard cap refuse; without one, the plain limit', () => {
   process.env.DOUBLETAKE_BUSY_LIMIT = '1';
   process.env.DOUBLETAKE_BUSY_BASELINE = '7';
   expect(baselineLimit()).toBe(7);
-  expect(tooBusy(1.5, 0)).toBeDefined(); // no baseline measured yet: the plain limit
-  setSteady(new Map([['qemu', 4]]));
   const half = cpus().length / 2;
-  expect(tooBusy(half, 4.1)).toBeUndefined();
-  expect(tooBusy(half, 11)).toContain('above the steady load');
-  expect(tooBusy(cpus().length, 0)).toContain('cap');
-  delete process.env.DOUBLETAKE_BUSY_BASELINE;
-  expect(tooBusy(1.5, 0)).toContain('limit 1');
+  const base = { mean: half, busiest: half, top: [], busiestTop: [] };
+  expect(tooBusy(base)).toContain('limit 1'); // no baseline measured: the plain limit
+  expect(tooBusy({ ...base, busiestAll: half, busiestExcess: 4 })).toBeUndefined();
+  expect(tooBusy({ ...base, busiestAll: half, busiestExcess: 8 })).toContain('above the steady load');
+  expect(tooBusy({ ...base, busiestAll: cpus().length, busiestExcess: 0 })).toContain('cap');
 });

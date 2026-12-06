@@ -9,15 +9,12 @@ import { isCount, metricInfo } from './metrics.ts';
 import { openProbe } from './adapter.ts';
 import { PROBE_METRICS, type ProbeDetail, typical } from './probe.ts';
 import {
-  addByProgram,
   coresBetween,
-  excessCores,
   ignoringBackground,
   type Others,
   setSteady,
   snapshot,
-  steadyLoad,
-  summarize,
+  steadyBetween,
   watchOthers,
 } from './host.ts';
 import { type ProfileSettings, profileCase } from './profile/session.ts';
@@ -143,15 +140,28 @@ export const baselineLimit = (): number | undefined => {
 };
 const hardCap = () => cpus().length * 0.9;
 
-/** Why a stretch of other load is too much for a timed block, or undefined. */
-export function tooBusy(total: number, excess: number | undefined): string | undefined {
+/**
+ * Why other load over a stretch is too much for a timed block, or undefined: the plain busy limit on its busiest 5 s,
+ * or with a steady baseline, load above it past DOUBLETAKE_BUSY_BASELINE or everything past 90% of the cores.
+ */
+export function tooBusy(others: Others): string | undefined {
   const delta = baselineLimit();
-  if (delta === undefined || !steadyLoad() || excess === undefined)
-    return total > limit() ? `${total.toFixed(1)} of ${cpus().length} cores (limit ${limit()})` : undefined;
-  if (total > hardCap()) return `${total.toFixed(1)} of ${cpus().length} cores (cap ${hardCap().toFixed(1)})`;
-  return excess > delta
-    ? `${excess.toFixed(1)} cores above the steady load (limit ${delta}; ${total.toFixed(1)} in all)`
+  if (delta === undefined || others.busiestExcess === undefined)
+    return others.busiest > limit()
+      ? `${others.busiest.toFixed(1)} of ${cpus().length} cores (limit ${limit()}; ${busyWith(others.busiestTop)})`
+      : undefined;
+  if ((others.busiestAll ?? others.busiest) > hardCap())
+    return `${(others.busiestAll ?? others.busiest).toFixed(1)} of ${cpus().length} cores (cap ${hardCap().toFixed(1)}; ${busyWith(others.busiestTop)})`;
+  return others.busiestExcess > delta
+    ? `${others.busiestExcess.toFixed(1)} cores above the steady load (limit ${delta}; ${busyWith(others.excessTop ?? [])})`
     : undefined;
+}
+
+/** Other processes' load over the next 5 s, as a block counts it (`watchOthers`). */
+async function sample(o: Pick<BenchOptions, 'device'>): Promise<Others> {
+  const watch = watchOthers(isDevice(o));
+  await sleep(5000);
+  return watch.stop();
 }
 
 const isDevice = (o: Pick<BenchOptions, 'device'>) => (command: string, pid: number) =>
@@ -166,15 +176,8 @@ async function quiet(o: BenchOptions): Promise<void> {
   let said = false;
   for (;;) {
     if (o.deadline !== undefined && Date.now() >= o.deadline) throw new Cut();
-    const before = await snapshot(isDevice(o));
-    await sleep(5000);
-    const after = await snapshot(isDevice(o));
-    const cores = coresBetween(before, after);
-    const programs = new Map<string, number>();
-    addByProgram(before, after, programs);
-    const busy = busyWith(summarize([{ ms: after.at - before.at, cores, programs }]).top);
+    const busyNow = tooBusy(await sample(o));
     const waited = Date.now() - started;
-    const busyNow = tooBusy(cores, steadyLoad() && excessCores(cores, programs, after.at - before.at));
     if (!busyNow) {
       o.queue.waitedMs += waited;
       if (o.deadline !== undefined && Date.now() >= o.deadline) throw new Cut();
@@ -189,10 +192,10 @@ async function quiet(o: BenchOptions): Promise<void> {
       o.queue.waitedMs += waited;
       throw new Refusal(
         'Background',
-        `other processes still used ${busyNow} (${busy}) after ${Math.round(o.queue.waitedMs / 60_000)} min of waiting: run where nothing else runs, or wrap the bench in the host's lock; the runs so far are in runs.ndjson`,
+        `other processes still used ${busyNow} after ${Math.round(o.queue.waitedMs / 60_000)} min of waiting: run where nothing else runs, or wrap the bench in the host's lock; the runs so far are in runs.ndjson`,
       );
     }
-    if (!said) o.log(`waiting for the host to go quiet: other processes use ${busyNow} (${busy})`);
+    if (!said) o.log(`waiting for the host to go quiet: other processes use ${busyNow}`);
     said = true;
     await sleep(Math.max(0, Math.min(10_000, (o.deadline ?? Number.POSITIVE_INFINITY) - Date.now())));
   }
@@ -291,29 +294,27 @@ async function paused(o: BenchOptions, name: string, before: number): Promise<nu
 }
 
 /**
- * The steady baseline (DOUBLETAKE_BUSY_BASELINE): once the host is quiet by the plain limit, 10 s of other
- * programs' load, per program. Blocks then count only load above it.
+ * The steady baseline (DOUBLETAKE_BUSY_BASELINE): once the host is quiet by the plain limit, 10 s of the steady
+ * background processes' load (emulators, macOS services), by pid; the sample itself must pass the plain limit too.
+ * Blocks then count those processes only above their own baseline, and everything else whole.
  */
 async function measureSteady(o: BenchOptions): Promise<void> {
-  await quiet(o);
-  const before = await snapshot(isDevice(o));
-  await sleep(10_000);
-  const after = await snapshot(isDevice(o));
-  const ms = Math.max(1, after.at - before.at);
-  const programs = new Map<string, number>();
-  addByProgram(before, after, programs);
-  const load = new Map([...programs].map(([name, cpu]) => [name, cpu / ms]));
-  setSteady(load);
-  const top = [...load].toSorted((a, b) => b[1] - a[1]).slice(0, 3);
-  const cores = coresBetween(before, after);
-  o.experiment.steady_load = {
-    cores: round2(cores),
-    top: top.map(([name, c]) => ({ name, cores: round2(c) })),
-    limit: baselineLimit() ?? 0,
-  };
-  o.log(
-    `steady load: ${cores.toFixed(1)} cores (${top.map(([n, c]) => `${n} ${c.toFixed(1)}`).join(', ')}); blocks count only load above it (limit ${baselineLimit()})`,
-  );
+  for (;;) {
+    await quiet(o);
+    const before = await snapshot(isDevice(o));
+    await sleep(10_000);
+    const after = await snapshot(isDevice(o));
+    const cores = coresBetween(before, after);
+    if (cores > limit()) continue; // something started meanwhile: wait for quiet again
+    const load = steadyBetween(before, after);
+    setSteady(load);
+    const credited = [...load.values()].reduce((sum, c) => sum + c, 0);
+    o.experiment.steady_load = { cores: round2(credited), total: round2(cores), limit: baselineLimit() ?? 0 };
+    o.log(
+      `steady load: ${credited.toFixed(1)} of ${cores.toFixed(1)} cores from emulators and system services; blocks count only load above it (limit ${baselineLimit()})`,
+    );
+    return;
+  }
 }
 
 const round2 = (x: number) => Math.round(x * 100) / 100;
@@ -355,11 +356,11 @@ async function block(o: BenchOptions, name: string, c: Case, v: Variant, tag: st
   const { result, others } = await watched(o, { case: name, block: tag, role: v.role }, () =>
     measureBlock(o, name, c, v, tag),
   );
-  const busy = tooBusy(others.busiest, others.busiestExcess);
+  const busy = tooBusy(others);
   if (busy)
     throw new Refusal(
       'Background',
-      `${name} ${tag} ${v.role}: other processes used ${busy} for 5 s during the block (in those 5 s, in cores: ${busyWith(others.busiestTop)}; over the block: ${busyWith(others.top)}): something else is using the machine`,
+      `${name} ${tag} ${v.role}: other processes used ${busy} for 5 s during the block (over the block: ${busyWith(others.top)}): something else is using the machine`,
     );
   return result;
 }
@@ -685,7 +686,15 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   await saveExperiment(o.dir, o.experiment);
   await o.device.prepare();
   if (o.base.appId !== o.head.appId) await Promise.all([install(o, o.base), install(o, o.head)].map((p) => p));
-  if (baselineLimit() !== undefined) await measureSteady(o);
+  setSteady(undefined); // a baseline belongs to one bench
+  if (baselineLimit() !== undefined) {
+    try {
+      await measureSteady(o);
+    } catch (error) {
+      if (!(error instanceof Cut)) throw error;
+      o.stoppedBy ??= 'deadline'; // every case is listed incomplete below
+    }
+  }
   for (const name of o.pairs === 0 && o.profile ? [] : o.cases) {
     // Between cases: the host may pause the bench for its builds (the warm-up blocks follow), or stop it.
     if (wouldOverrun(o, 0)) o.stoppedBy ??= 'deadline';
