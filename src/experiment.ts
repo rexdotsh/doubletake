@@ -60,6 +60,9 @@ export type BenchOptions = {
 /** A case cut short (deadline or the host's lock queue) before it had pairs to compare: the bench isn't complete. */
 class Incomplete extends Error {}
 
+/** The deadline passed while a block waited for a quiet host: the block doesn't start, the pairs done stand. */
+class Cut extends Error {}
+
 /** Whether work expected to take `ms` more would end past the deadline. */
 const wouldOverrun = (o: Pick<BenchOptions, 'deadline'>, ms: number) =>
   o.deadline !== undefined && Date.now() + ms > o.deadline;
@@ -147,7 +150,12 @@ async function quiet(o: BenchOptions): Promise<void> {
     const waited = Date.now() - started;
     if (cores <= limit()) {
       o.queue.waitedMs += waited;
+      if (o.deadline !== undefined && Date.now() >= o.deadline) throw new Cut();
       return;
+    }
+    if (o.deadline !== undefined && Date.now() >= o.deadline) {
+      o.queue.waitedMs += waited;
+      throw new Cut();
     }
     if (o.queue.waitedMs + waited > o.queue.budgetMs) {
       // Spent: the next case refuses at its first busy sample instead of waiting the budget again.
@@ -411,8 +419,14 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
 
   o.log(`${name}: warm-up blocks (discarded)`);
   const warmStarted = Date.now();
-  await block(o, name, c, o.base, 'warm');
-  await block(o, name, c, o.head, 'warm');
+  try {
+    await block(o, name, c, o.base, 'warm');
+    await block(o, name, c, o.head, 'warm');
+  } catch (error) {
+    if (!(error instanceof Cut)) throw error;
+    o.stoppedBy ??= 'deadline';
+    throw new Incomplete(`${name}: the deadline passed while waiting for a quiet host`);
+  }
   const warmMs = Date.now() - warmStarted; // a pair's length until one is measured
   const nextBaseFirst = pairOrder();
   // This case's own pair length: the next pair (and after a pause its two re-warm blocks, about one more) must end
@@ -439,17 +453,27 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     const pause = between >= REWARM_MS;
     if (between > 0 && atDeadline(pause ? 2 : 1)) break;
     const baseFirst = nextBaseFirst(pause);
-    if (pause) {
-      // Other work ran on the host: both sides start the next pair from the same fresh state again, in its order.
-      o.log(`${name}: paused before pair ${i + 1}; warm-up blocks again (discarded)`);
-      const warm = baseFirst ? [o.base, o.head] : [o.head, o.base];
-      await block(o, name, c, get(warm, 0), `warm${i}`);
-      await block(o, name, c, get(warm, 1), `warm${i}`);
-    }
     const order = baseFirst ? [o.base, o.head] : [o.head, o.base];
     const pairStarted = Date.now();
-    const first = await block(o, name, c, get(order, 0), `p${i}`);
-    const second = await block(o, name, c, get(order, 1), `p${i}`);
+    let first: Block;
+    let second: Block;
+    try {
+      if (pause) {
+        // Other work ran on the host: both sides start the next pair from the same fresh state again, in its order.
+        o.log(`${name}: paused before pair ${i + 1}; warm-up blocks again (discarded)`);
+        await block(o, name, c, get(order, 0), `warm${i}`);
+        await block(o, name, c, get(order, 1), `warm${i}`);
+      }
+      first = await block(o, name, c, get(order, 0), `p${i}`);
+      second = await block(o, name, c, get(order, 1), `p${i}`);
+    } catch (error) {
+      if (!(error instanceof Cut)) throw error;
+      // The deadline passed waiting for a quiet host: this pair never started its second half; the done ones stand.
+      stopped = `deadline at ${pairs.length} pairs`;
+      o.stoppedBy ??= 'deadline';
+      cut = true;
+      break;
+    }
     lengths.push(Date.now() - pairStarted);
     o.pairMs = median(lengths);
     const pair: [Block, Block] = baseFirst ? [first, second] : [second, first];
@@ -477,10 +501,14 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
       break;
     }
   }
-  // Cut short: the estimate and guidance from all completed pairs, at the mode's own level, not the last look's.
-  // The cut reads only the clock and the host's queue, never the data, so the verdict stands; it's still flagged.
+  // Cut short: the estimate, interval and needed pairs from all completed pairs, but no verdict. The clock depends
+  // on the measured times (slow runs use it up), so an unplanned stop could pick a lucky prefix.
   if (cut) primary = comparisonOf(c.primary, pairs, level, bound, floor);
-  if (cut && primary) o.experiment.warnings.push(`${name}: ${stopped}, not at a planned look`);
+  if (cut && primary) {
+    primary.verdict_kind = 'unclear';
+    primary.decided = false;
+    stopped += ': estimate only (not a planned look)';
+  }
   if (cut && !primary) throw new Incomplete(`${name}: ${stopped}, too few pairs for a verdict`);
   primary ??= comparisonOf(c.primary, pairs, level, bound, floor);
   if (!primary) throw new Refusal('PrimaryRefused', `${name}: no values for ${c.primary}`);
@@ -648,7 +676,16 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     o.experiment.warnings.push(`${why()}: profiles skipped`);
     profile = undefined;
   }
-  await profiles({ ...o, profile }, [o.base, o.head], prepare);
+  const extra = async (what: string, run: () => Promise<void>) => {
+    try {
+      await run();
+    } catch (error) {
+      if (!(error instanceof Cut)) throw error;
+      o.stoppedBy ??= 'deadline';
+      o.experiment.warnings.push(`deadline: ${what} cut short`);
+    }
+  };
+  await extra('profiles', () => profiles({ ...o, profile }, [o.base, o.head], prepare));
   const directed = o.experiment.series.filter(
     (s) => s.primary.verdict_kind === 'better' || s.primary.verdict_kind === 'worse',
   );
@@ -658,7 +695,9 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   } else if (o.autoProfile && directed.length) {
     o.log(`why: profiling ${directed.map((s) => s.case).join(', ')} (its primary moved; --why off skips this)`);
     try {
-      await profiles({ ...o, profile: o.autoProfile, cases: directed.map((s) => s.case) }, [o.base, o.head], prepare);
+      await extra('why profiles', () =>
+        profiles({ ...o, profile: o.autoProfile, cases: directed.map((s) => s.case) }, [o.base, o.head], prepare),
+      );
     } catch (error) {
       // Profiles explain a verdict; failing to record them never costs the verdict.
       const reason = `auto-profile failed: ${error instanceof Error ? error.message : String(error)}`;
@@ -681,7 +720,9 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   } else if (o.video) {
     o.log(`${o.video}: filming one block per side`);
     const name = o.video;
-    o.experiment.video = await filmOrWarn(o, name, () => film(o, name));
+    await extra('film', async () => {
+      o.experiment.video = await filmOrWarn(o, name, () => film(o, name));
+    });
   }
   await saveExperiment(o.dir, o.experiment);
   return o.experiment;
