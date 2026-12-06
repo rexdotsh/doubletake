@@ -41,8 +41,8 @@ export type Case = {
   runs?: number;
   /**
    * Tap metrics from the screen recording's first change inside this region, fractions [x, y, w, h] of the
-   * screen, rather than the platform's frames: on Android instead of FrameTimeline presents (an emulator marks
-   * many of its frames late or dropped); on iOS, the recording it already uses, narrowed to the region.
+   * screen, rather than the platform's frames: on Android (API 35+: its input trace and screenrecord's frame clock)
+   * instead of FrameTimeline presents; on iOS, the recording it already uses, narrowed to the region.
    */
   watch?: [number, number, number, number];
   /** Equivalence bound for `same`, as a percentage. */

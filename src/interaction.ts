@@ -157,16 +157,15 @@ const TAP_SHARE = 0.0025;
 
 /**
  * When a recording's frames changed: each frame that differs from the last frame counted as a change (so a
- * slow fade still counts once it has moved far enough). `times` are the frames' own times, ms. With `watch`, only
- * pixels inside it count, and the share is of its pixels.
+ * slow fade still counts once it has moved far enough). `times` are the frames' own times, ms. A watched region is
+ * cropped out of the video before it is made small, so these frames are only its pixels.
  */
 export function screenChanges(
   frames: readonly Uint8Array[],
   times: readonly number[],
   ignore: readonly Region[] = [],
-  watch?: Region,
 ): Change[] {
-  const keep = mask(ignore, watch);
+  const keep = mask(ignore);
   const found: Change[] = [];
   let anchor = frames[0];
   for (let i = 1; i < frames.length; i++) {

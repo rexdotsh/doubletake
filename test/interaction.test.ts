@@ -13,7 +13,15 @@ import {
   touchDowns,
 } from '../src/interaction.ts';
 import { parseInputTrace } from '../src/perfetto.ts';
-import { decodeTimed, ffmpegPath, ffprobePath, presentationTimes, resample } from '../src/visual.ts';
+import {
+  decodeTimed,
+  ffmpegPath,
+  ffprobePath,
+  grayFilter,
+  presentationTimes,
+  resample,
+  within,
+} from '../src/visual.ts';
 import { get } from '../src/util.ts';
 import { spawnSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -172,18 +180,12 @@ test('a slow fade counts as a change once it has moved far enough, not on every 
   expect(changes.map((c) => c.shown)).toEqual([50, 83]);
 });
 
-test('with a watched region, only a change inside it times the tap, its share of the region alone', () => {
-  const W = 72 * 156;
-  const base = new Uint8Array(W).fill(50);
-  // A clock ticking in the top rows (outside the region) at 16 ms; the tapped box (rows 100–119) changes at 50 ms.
-  const ticked = Uint8Array.from(base, (v, i) => (i < 72 * 4 ? 200 : v));
-  const boxed = Uint8Array.from(ticked, (v, i) => (i >= 72 * 100 && i < 72 * 120 ? 0 : v));
-  const frames = [base, ticked, ticked, boxed];
-  expect(screenChanges(frames, [0, 16, 33, 50]).map((c) => c.shown)).toEqual([16, 50]);
-  expect(screenChanges(frames, [0, 16, 33, 50], [], [0, 100 / 156, 1, 20 / 156]).map((c) => c.shown)).toEqual([50]);
-  // A small change is a large share of a small region: 4 of its 20 rows.
-  const corner = Uint8Array.from(base, (v, i) => (i >= 72 * 100 && i < 72 * 104 ? 0 : v));
-  expect(screenChanges([base, corner], [0, 16], [], [0, 100 / 156, 1, 20 / 156]).map((c) => c.shown)).toEqual([16]);
+test('a watched region is cut out of the full-size video before it is made small, so no pixel outside it counts', () => {
+  // Scaling first would average pixels across the region's edge into the region's small pixels.
+  expect(grayFilter([0, 0.9, 1, 0.1])).toBe('crop=iw*1:ih*0.1:iw*0:ih*0.9,scale=72:156,format=gray');
+  expect(grayFilter()).toBe('scale=72:156,format=gray');
+  // An ignored region, given on the whole screen, lands in the cut-out's own frame.
+  expect(within([0, 0.5, 1, 0.5], [0.5, 0.75, 0.25, 0.25])).toEqual([0.5, 0.5, 0.25, 0.5]);
 });
 
 // A minimal protobuf writer for synthetic traces.
@@ -398,6 +400,36 @@ test.skipIf(!tools)('a variable-rate H.264 clip with B-frames decodes at its fra
     expect(Math.round(get(times, 15))).toBe(500);
     expect(Math.round(get(times, 29))).toBe(1900);
     expect(times.every((t, i) => i === 0 || t > get(times, i - 1))).toBe(true);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!tools)('a change just outside the watched region never times a tap; one inside does', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'doubletake-watch-'));
+  try {
+    const file = join(dir, 'watch.mp4');
+    // 720×1560, 30 fps: a bar 10 px above the watched lower half from frame 10, a box inside it from frame 20.
+    const made = spawnSync(ffmpegPath(), [
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'color=c=black:size=720x1560:rate=30',
+      '-frames:v',
+      '30',
+      '-vf',
+      "drawbox=y=760:h=20:w=720:c=white:t=fill:enable='gte(n,10)',drawbox=y=1000:h=200:w=720:c=white:t=fill:enable='gte(n,20)'",
+      '-c:v',
+      'libx264',
+      '-pix_fmt',
+      'yuv420p',
+      file,
+    ]);
+    if (made.status !== 0) return;
+    const { frames, times } = await decodeTimed(file, [0, 0.5, 1, 0.5]);
+    expect(screenChanges(frames, times).map((c) => Math.round(c.shown))).toEqual([667]);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

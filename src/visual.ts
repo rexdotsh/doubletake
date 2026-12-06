@@ -49,9 +49,9 @@ export function resample({ frames, times }: { frames: Uint8Array[]; times: numbe
  * the DTS, about a second early in the simulator's B-frame recordings). A timeline that has a frame without one,
  * or goes back, is refused.
  */
-export async function decodeTimed(file: string): Promise<{ frames: Uint8Array[]; times: number[] }> {
+export async function decodeTimed(file: string, crop?: Region): Promise<{ frames: Uint8Array[]; times: number[] }> {
   const [frames, probe] = await Promise.all([
-    decode(file),
+    decode(file, crop),
     run(ffprobePath(), [
       '-v',
       'error',
@@ -93,8 +93,14 @@ export function ffprobePath(): string {
   return ffmpeg.endsWith('ffmpeg') ? `${ffmpeg.slice(0, -'ffmpeg'.length)}ffprobe` : 'ffprobe';
 }
 
+/** The ffmpeg filter for the small gray frames: `crop` (fractions [x, y, w, h]) is cut out first, at full size. */
+export function grayFilter(crop?: Region): string {
+  const cut = crop ? `crop=iw*${crop[2]}:ih*${crop[3]}:iw*${crop[0]}:ih*${crop[1]},` : '';
+  return `${cut}scale=${WIDTH}:${HEIGHT},format=gray`;
+}
+
 /** Every frame, in presentation order, as small gray frames on stdout (each frame passed through, none made up). */
-function decode(file: string): Promise<Uint8Array[]> {
+function decode(file: string, crop?: Region): Promise<Uint8Array[]> {
   return new Promise((resolve, reject) => {
     const args = [
       '-hide_banner',
@@ -105,7 +111,7 @@ function decode(file: string): Promise<Uint8Array[]> {
       '-fps_mode',
       'passthrough',
       '-vf',
-      `scale=${WIDTH}:${HEIGHT},format=gray`,
+      grayFilter(crop),
       '-f',
       'rawvideo',
       '-',
@@ -128,18 +134,19 @@ function decode(file: string): Promise<Uint8Array[]> {
   });
 }
 
-/** Pixels that count: all but `ignore`, or only those inside `only` (still less `ignore`). */
-export function mask(ignore: readonly Region[], only?: Region): Uint8Array {
-  const keep = new Uint8Array(WIDTH * HEIGHT).fill(only ? 0 : 1);
-  if (only) paint(keep, only, 1);
-  for (const r of ignore) paint(keep, r, 0);
+/** Pixels that count: all but `ignore`. */
+export function mask(ignore: readonly Region[]): Uint8Array {
+  const keep = new Uint8Array(WIDTH * HEIGHT).fill(1);
+  for (const [x, y, w, h] of ignore)
+    for (let row = Math.max(0, Math.floor(y * HEIGHT)); row < Math.min(HEIGHT, Math.ceil((y + h) * HEIGHT)); row++)
+      for (let col = Math.max(0, Math.floor(x * WIDTH)); col < Math.min(WIDTH, Math.ceil((x + w) * WIDTH)); col++)
+        keep[row * WIDTH + col] = 0;
   return keep;
 }
 
-function paint(keep: Uint8Array, [x, y, w, h]: Region, value: 0 | 1): void {
-  for (let row = Math.floor(y * HEIGHT); row < Math.min(HEIGHT, Math.ceil((y + h) * HEIGHT)); row++)
-    for (let col = Math.floor(x * WIDTH); col < Math.min(WIDTH, Math.ceil((x + w) * WIDTH)); col++)
-      keep[row * WIDTH + col] = value;
+/** A screen region in the frame of `crop`, the part of the screen a cropped video shows. */
+export function within(crop: Region, [x, y, w, h]: Region): Region {
+  return [(x - crop[0]) / crop[2], (y - crop[1]) / crop[3], w / crop[2], h / crop[3]];
 }
 
 export function changed(a: Uint8Array, b: Uint8Array, keep: Uint8Array, level = LEVEL, share = SHARE): boolean {
