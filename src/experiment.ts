@@ -1,4 +1,4 @@
-import { appendFile, mkdir } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { cpus } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Bench, Case } from './bench.ts';
@@ -25,7 +25,7 @@ import { type Experiment, type Series, type Variant, lockDevice, saveExperiment 
 import { spawn } from 'node:child_process';
 import { sleep } from './sh.ts';
 import { type Clip, sideBySide } from './video.ts';
-import { get } from './util.ts';
+import { get, isRecord } from './util.ts';
 
 export type BenchOptions = {
   device: Device;
@@ -55,7 +55,48 @@ export type BenchOptions = {
   pairMs?: number;
   /** Set when the host's lock queue asked the bench to stop (`DOUBLETAKE_BETWEEN_PAIRS` exit 3): nothing more starts. */
   stoppedBy?: string;
+  /** `--resume`: the cut series to continue, by case (series.json from the run that stopped). */
+  resume?: Record<string, SeriesState>;
 };
+
+/** A block as saved for `--resume` (its `varying` set as a list). */
+type SavedBlock = Omit<Block, 'varying'> & { varying: string[] };
+
+/** Where a series stands after each pair (series.json), so a stopped bench can go on from its pairs. */
+export type SeriesState = {
+  pairs: [SavedBlock, SavedBlock][];
+  lengths: number[];
+  /** Which side goes first next, per kind of pair (pairOrder). */
+  next: { resumed: boolean; ordinary: boolean };
+  /** How many times the series has been resumed: block tags of a resumed run end in r<n>, so none repeats. */
+  resumes: number;
+};
+
+const STATE = 'series.json';
+const isState = (v: unknown): v is SeriesState =>
+  isRecord(v) &&
+  Array.isArray(v.pairs) &&
+  Array.isArray(v.lengths) &&
+  isRecord(v.next) &&
+  typeof v.resumes === 'number';
+const saved = (b: Block): SavedBlock => ({ ...b, varying: [...b.varying] });
+const restored = (b: SavedBlock): Block => ({ ...b, varying: new Set(b.varying) });
+
+/** The cut series of an experiment, by case. */
+export async function readSeriesStates(dir: string): Promise<Record<string, SeriesState>> {
+  const parsed: unknown = JSON.parse(await readFile(join(dir, STATE), 'utf8').catch(() => '{}'));
+  const states: Record<string, SeriesState> = {};
+  if (isRecord(parsed)) for (const [name, state] of Object.entries(parsed)) if (isState(state)) states[name] = state;
+  return states;
+}
+
+async function writeSeriesState(dir: string, name: string, state: SeriesState | undefined): Promise<void> {
+  const all = await readSeriesStates(dir);
+  if (state) all[name] = state;
+  else delete all[name];
+  await writeFile(join(dir, `${STATE}.tmp`), `${JSON.stringify(all)}\n`);
+  await rename(join(dir, `${STATE}.tmp`), join(dir, STATE));
+}
 
 /** A case cut short (deadline or the host's lock queue) before it had pairs to compare: the bench isn't complete. */
 class Incomplete extends Error {}
@@ -232,8 +273,7 @@ export function betweenPairs(log: (line: string) => void, maxMs = BETWEEN_MAX_MS
  * each on their own, so both kinds are balanced whatever the pauses' cadence, and a lingering effect of the
  * paused-for work lands on both sides alike.
  */
-export function pairOrder(): (afterPause: boolean) => boolean {
-  const next = { resumed: true, ordinary: true };
+export function pairOrder(next = { resumed: true, ordinary: true }): (afterPause: boolean) => boolean {
   return (afterPause) => {
     const kind = afterPause ? 'resumed' : 'ordinary';
     const baseFirst = next[kind];
@@ -407,32 +447,41 @@ function isLook(n: number, o: BenchOptions): boolean {
 }
 
 /** Runs one case as a series: a discarded block per side, then alternating pairs until a look decides. */
-async function series(o: BenchOptions, name: string): Promise<Series> {
+async function series(o: BenchOptions, name: string, from?: SeriesState): Promise<Series> {
   const c = caseOf(o.bench, name);
   const bound = c.bound ? pct(c.bound) : DEFAULT_BOUND;
   const floor = c.floor ? pct(c.floor) : undefined;
   const maxPairs = o.pairs === 'auto' ? get(LOOKS, LOOKS.length - 1) : o.pairs;
   const level = o.pairs === 'auto' ? POCOCK_LEVEL : 0.95;
-  const pairs: [Block, Block][] = [];
+  const pairs: [Block, Block][] = (from?.pairs ?? []).map(([b, h]) => [restored(b), restored(h)]);
   const started = Date.now();
   let stopped = `${maxPairs} pairs`;
   let primary: Comparison | null = null;
+  // A resumed series goes on from its pairs as after a pause: fresh warm-up blocks before its next pair, and tags
+  // that never repeat the earlier run's.
+  const resumes = from ? from.resumes + 1 : 0;
+  const tag = (t: string) => (resumes ? `${t}r${resumes}` : t);
 
-  o.log(`${name}: warm-up blocks (discarded)`);
-  const warmStarted = Date.now();
-  try {
-    await block(o, name, c, o.base, 'warm');
-    await block(o, name, c, o.head, 'warm');
-  } catch (error) {
-    if (!(error instanceof Cut)) throw error;
-    o.stoppedBy ??= 'deadline';
-    throw new Incomplete(`${name}: the deadline passed while waiting for a quiet host`);
+  let warmMs = 0; // a pair's length until one is measured
+  if (from) o.log(`${name}: resuming after ${pairs.length} pairs`);
+  else {
+    o.log(`${name}: warm-up blocks (discarded)`);
+    const warmStarted = Date.now();
+    try {
+      await block(o, name, c, o.base, 'warm');
+      await block(o, name, c, o.head, 'warm');
+    } catch (error) {
+      if (!(error instanceof Cut)) throw error;
+      o.stoppedBy ??= 'deadline';
+      throw new Incomplete(`${name}: the deadline passed while waiting for a quiet host`);
+    }
+    warmMs = Date.now() - warmStarted;
   }
-  const warmMs = Date.now() - warmStarted; // a pair's length until one is measured
-  const nextBaseFirst = pairOrder();
+  const next = from ? { ...from.next } : { resumed: true, ordinary: true };
+  const nextBaseFirst = pairOrder(next);
   // This case's own pair length: the next pair (and after a pause its two re-warm blocks, about one more) must end
   // before the deadline. Stopped early, the verdict comes from every completed pair.
-  const lengths: number[] = [];
+  const lengths: number[] = [...(from?.lengths ?? [])];
   let cut = false;
   const atDeadline = (pairsNeeded: number) => {
     if (!wouldOverrun(o, (lengths.length ? median(lengths) : warmMs) * pairsNeeded)) return false;
@@ -443,15 +492,16 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     return true;
   };
 
-  for (let i = 0; i < maxPairs; i++) {
-    if (atDeadline(1)) break;
-    const between = i > 0 ? await paused(o, name, i + 1) : 0;
+  for (let i = pairs.length; i < maxPairs; i++) {
+    const resuming = from !== undefined && i === from.pairs.length;
+    if (atDeadline(resuming ? 2 : 1)) break;
+    const between = i > 0 && !resuming ? await paused(o, name, i + 1) : 0;
     if (between === STOP) {
       stopped = `${o.stoppedBy === 'deadline' ? 'deadline' : "stopped by the host's lock queue"} at ${pairs.length} pairs`;
       cut = true;
       break;
     }
-    const pause = between >= REWARM_MS;
+    const pause = resuming || between >= REWARM_MS;
     if (between > 0 && atDeadline(pause ? 2 : 1)) break;
     const baseFirst = nextBaseFirst(pause);
     const order = baseFirst ? [o.base, o.head] : [o.head, o.base];
@@ -461,12 +511,12 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     try {
       if (pause) {
         // Other work ran on the host: both sides start the next pair from the same fresh state again, in its order.
-        o.log(`${name}: paused before pair ${i + 1}; warm-up blocks again (discarded)`);
-        await block(o, name, c, get(order, 0), `warm${i}`);
-        await block(o, name, c, get(order, 1), `warm${i}`);
+        o.log(`${name}: ${resuming ? 'resumed' : 'paused'} before pair ${i + 1}; warm-up blocks again (discarded)`);
+        await block(o, name, c, get(order, 0), tag(`warm${i}`));
+        await block(o, name, c, get(order, 1), tag(`warm${i}`));
       }
-      first = await block(o, name, c, get(order, 0), `p${i}`);
-      second = await block(o, name, c, get(order, 1), `p${i}`);
+      first = await block(o, name, c, get(order, 0), tag(`p${i}`));
+      second = await block(o, name, c, get(order, 1), tag(`p${i}`));
     } catch (error) {
       if (!(error instanceof Cut)) throw error;
       // The deadline passed waiting for a quiet host: this pair never started its second half; the done ones stand.
@@ -479,6 +529,12 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     o.pairMs = median(lengths);
     const pair: [Block, Block] = baseFirst ? [first, second] : [second, first];
     pairs.push(pair);
+    await writeSeriesState(o.dir, name, {
+      pairs: pairs.map(([b, h]) => [saved(b), saved(h)]),
+      lengths,
+      next,
+      resumes,
+    });
     const refusal = pair[0].refused[c.primary] ?? pair[1].refused[c.primary];
     if (refusal) throw new Refusal('PrimaryRefused', `${name}: ${c.primary} refused: ${refusal}`);
     const b = pair[0].values[c.primary];
@@ -510,6 +566,7 @@ async function series(o: BenchOptions, name: string): Promise<Series> {
     primary.decided = false;
     stopped += ': estimate only (not a planned look)';
   }
+  if (!cut) await writeSeriesState(o.dir, name, undefined); // done: nothing to resume
   if (cut && !primary) throw new Incomplete(`${name}: ${stopped}, too few pairs for a verdict`);
   primary ??= comparisonOf(c.primary, pairs, level, bound, floor);
   if (!primary) throw new Refusal('PrimaryRefused', `${name}: no values for ${c.primary}`);
@@ -636,6 +693,9 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
   await o.device.prepare();
   if (o.base.appId !== o.head.appId) await Promise.all([install(o, o.base), install(o, o.head)].map((p) => p));
   for (const name of o.pairs === 0 && o.profile ? [] : o.cases) {
+    // Resumed: a case an earlier run finished (or refused) stays as it was.
+    if (o.experiment.series.some((x) => x.case === name) || o.experiment.refused_cases?.some((x) => x.case === name))
+      continue;
     // Between cases: the host may pause the bench for its builds (the warm-up blocks follow), or stop it.
     if (wouldOverrun(o, 0)) o.stoppedBy ??= 'deadline';
     if (o.cases.indexOf(name) > 0 && !o.stoppedBy) await paused(o, name, 1);
@@ -646,7 +706,7 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
       continue;
     }
     try {
-      o.experiment.series.push(await series(o, name));
+      o.experiment.series.push(await series(o, name, o.resume?.[name]));
     } catch (error) {
       if (error instanceof Incomplete) {
         (o.experiment.incomplete ??= []).push({ case: name, reason: error.message });
@@ -716,6 +776,7 @@ async function benchLocked(o: BenchOptions): Promise<Experiment> {
     }
   }
   o.experiment.warnings.push(...compileWarnings(o.experiment.plan));
+  if (o.stoppedBy && o.stoppedBy !== 'deadline') o.experiment.stopped_by = 'host';
   o.experiment.decided =
     !o.experiment.refused_cases?.length &&
     !o.experiment.incomplete?.length &&

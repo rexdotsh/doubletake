@@ -8,7 +8,7 @@ import type { Device } from './device.ts';
 import { COMPILE_MODES, type CompileMode, Refusal, checkAppId } from './device.ts';
 import { androidDevice } from './android.ts';
 import { appRoot, bundleReport, groupAppCode, readBundle } from './bundle.ts';
-import { runBench, runCheck } from './experiment.ts';
+import { readSeriesStates, runBench, runCheck } from './experiment.ts';
 import { symbolFiles } from './profile/session.ts';
 import { serve } from './mcp.ts';
 import { iosDevice, listSimulators } from './ios.ts';
@@ -20,6 +20,7 @@ import {
   type Experiment,
   type Variant,
   claimExperiment,
+  resumeDir,
   home,
   loadExperiment,
   newId,
@@ -79,6 +80,8 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
                           profiles: speed-profile (default: the profiles ART has at compile time, such as an installed baseline profile),
                           verify (no AOT code), speed (all AOT), or none (left as installed)
   --queue <duration>      how long the whole bench may wait for a quiet host (default 30m), then exit 4
+  --resume                bench: go on with experiment --id after exit 7 (same builds and device): finished
+                          cases stay, cut series continue from their pairs after fresh warm-up blocks
   --deadline <duration>   bench: finish within this from the start: no pair, case, profile or film starts that
                           would end past it, and the verdict comes from the pairs done (e.g. 25m under a 30-min lock)
   --fail-on-regression    exit 6 when a primary is worse (CI)
@@ -88,6 +91,7 @@ const USAGE = `doubletake ${pkg.version}: A/B performance for React Native apps 
   environment (on the host): DOUBLETAKE_BUSY_LIMIT, DOUBLETAKE_IGNORE_BACKGROUND, DOUBLETAKE_BETWEEN_PAIRS (README)
 
   exit codes: 0 done · 1 error · 4 a primary or a case was refused · 5 not every primary decided · 6 regression
+              · 7 the host's lock queue stopped it between pairs: --resume --id <id> goes on from its pairs
 `;
 
 type Flags = {
@@ -109,6 +113,7 @@ type Flags = {
   compile?: string;
   'side-by-side'?: boolean;
   quick?: boolean;
+  resume?: boolean;
   'fail-on-regression'?: boolean;
   profile?: boolean;
   'profile-pairs'?: string;
@@ -148,6 +153,7 @@ const OPTIONS = {
   compile: { type: 'string' },
   'side-by-side': { type: 'boolean' },
   quick: { type: 'boolean' },
+  resume: { type: 'boolean' },
   'fail-on-regression': { type: 'boolean' },
   profile: { type: 'boolean' },
   'profile-pairs': { type: 'string' },
@@ -304,6 +310,7 @@ async function remote(command: 'bench' | 'check', file: string, ssh: string, fla
       ...(flags['fail-on-regression'] ? ['--fail-on-regression'] : []),
       ...(flags['side-by-side'] ? ['--side-by-side'] : []),
       ...(flags.quick ? ['--quick'] : []),
+      ...(flags.resume ? ['--resume'] : []),
       ...(flags.profile ? ['--profile'] : []),
     ],
   });
@@ -327,7 +334,9 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     return out(flags.json ? JSON.stringify({ id, state: 'running' }) : `${id}: running · doubletake progress ${id}`);
   }
   const id = flags.id ?? newId('exp');
-  const dir = await claimExperiment(id, process.env[CLAIM_ENV]);
+  if (flags.resume && (!flags.id || command !== 'bench'))
+    throw new Error('--resume continues a bench: give its --id (the run that stopped with exit 7)');
+  const dir = flags.resume ? await resumeDir(id) : await claimExperiment(id, process.env[CLAIM_ENV]);
   // On a host, the client that sent this run proves it owns the experiment with its token before fetching it.
   const owner = process.env[OWNER_ENV];
   if (owner) await writeFile(join(dir, OWNER_FILE), owner);
@@ -377,30 +386,47 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
   const pairs = flags.pairs === undefined || flags.pairs === 'auto' ? 'auto' : (int(flags.pairs, 'pairs') ?? 0);
   const runs = int(flags.runs, 'runs');
   const warmup = int(flags.warmup, 'warmup') ?? 1;
-  const experiment: Experiment = {
-    schema: 'doubletake.experiment.v1',
-    id,
-    kind: command === 'bench' ? 'experiment' : 'check',
-    created: new Date().toISOString(),
-    file: basename(file),
-    comparison: 'builds',
-    device: { platform, name: device.name, os: device.os, id: device.id, host: await hostLine() },
-    variants: command === 'bench' ? [base, head] : [head],
-    plan: {
-      pairs,
-      runs: runs ?? loaded.runs ?? 3,
-      warmup_runs: warmup,
-      warmup_blocks: 1,
-      order: 'ABBA',
-      install: base.appId === head.appId ? 'sequential' : 'side-by-side',
-      ...(platform === 'android' && { compile: { mode: compileMode(flags.compile), read: {} } }),
-    },
-    decided: false,
-    series: [],
-    checks: [],
-    warnings: [],
-    invocation: { argv: process.argv.slice(2), cwd: process.cwd() },
-  };
+  // --resume: the stopped experiment goes on; its finished and refused cases stay, its cut series continue from
+  // their pairs (series.json), and its cases not run start fresh.
+  const before = flags.resume ? (await loadExperiment(dir + '/result.json')).experiment : undefined;
+  const states = before ? await readSeriesStates(dir) : undefined;
+  if (before && before.variants.map((v) => v.appId).join() !== [base.appId, head.appId].join())
+    throw new Error(
+      `--resume ${id}: it compared ${before.variants.map((v) => v.appId).join(' and ')}, not these builds`,
+    );
+  const experiment: Experiment = before
+    ? {
+        ...before,
+        series: before.series.filter((x) => !states?.[x.case]),
+        incomplete: undefined,
+        stopped_by: undefined,
+        decided: false,
+        invocation: { argv: process.argv.slice(2), cwd: process.cwd() },
+      }
+    : {
+        schema: 'doubletake.experiment.v1',
+        id,
+        kind: command === 'bench' ? 'experiment' : 'check',
+        created: new Date().toISOString(),
+        file: basename(file),
+        comparison: 'builds',
+        device: { platform, name: device.name, os: device.os, id: device.id, host: await hostLine() },
+        variants: command === 'bench' ? [base, head] : [head],
+        plan: {
+          pairs,
+          runs: runs ?? loaded.runs ?? 3,
+          warmup_runs: warmup,
+          warmup_blocks: 1,
+          order: 'ABBA',
+          install: base.appId === head.appId ? 'sequential' : 'side-by-side',
+          ...(platform === 'android' && { compile: { mode: compileMode(flags.compile), read: {} } }),
+        },
+        decided: false,
+        series: [],
+        checks: [],
+        warnings: [],
+        invocation: { argv: process.argv.slice(2), cwd: process.cwd() },
+      };
   log(`doubletake ${id}: ${device.name} (${device.os}), ${cases.length} case(s), results in ${dir}`);
   const queue = { budgetMs: flags.queue ? ms(flags.queue) : 30 * 60_000, waitedMs: 0 };
   if (flags.why !== undefined && flags.why !== 'auto' && flags.why !== 'off')
@@ -435,6 +461,7 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
           video: flags.video,
           autoProfile,
           ...(flags.deadline && { deadline: Date.now() + ms(flags.deadline) }),
+          ...(states && { resume: states }),
         })
       : await runCheck(common);
   out(flags.json ? JSON.stringify(done, null, 2) : summary(done));
@@ -442,6 +469,7 @@ async function measure(command: 'bench' | 'check', file: string | undefined, fla
     process.exitCode = 4;
   else if (flags['fail-on-regression'] && done.series.some((s) => s.primary.verdict_kind === 'worse'))
     process.exitCode = 6;
+  else if (done.stopped_by === 'host') process.exitCode = 7;
   else if (command === 'bench' && !done.decided && !(pairs === 0 && profile)) process.exitCode = 5;
 }
 

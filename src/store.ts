@@ -59,6 +59,8 @@ export type Experiment = {
   };
   decided: boolean;
   series: Series[];
+  /** `host`: the host's lock queue stopped the bench between pairs (exit 7); `--resume` goes on from its pairs. */
+  stopped_by?: 'host';
   /** Cases not run or cut short before they had pairs to compare (`--deadline`, the host's lock queue). */
   incomplete?: { case: string; reason: string }[];
   /** Cases refused as a whole (a busy host): the experiment went on with the next case. */
@@ -95,6 +97,13 @@ export function experimentDir(id: string): string {
  * one experiment. `token`: the claim a detached parent reserved for its worker (reserveExperiment), consumed
  * once.
  */
+/** The folder of an experiment to resume (`--resume --id`): created on a client that never fetched it back. */
+export async function resumeDir(id: string): Promise<string> {
+  const dir = experimentDir(id);
+  await mkdir(dir, { recursive: true });
+  return dir;
+}
+
 export async function claimExperiment(id: string, token?: string): Promise<string> {
   const dir = experimentDir(id);
   await mkdir(dirname(dir), { recursive: true });
