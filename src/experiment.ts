@@ -301,14 +301,24 @@ async function paused(o: BenchOptions, name: string, before: number): Promise<nu
 async function measureSteady(o: BenchOptions): Promise<void> {
   for (;;) {
     await quiet(o);
+    if (o.deadline !== undefined && Date.now() >= o.deadline) throw new Cut();
     const before = await snapshot(isDevice(o));
     await sleep(10_000);
     const after = await snapshot(isDevice(o));
     const cores = coresBetween(before, after);
-    if (cores > limit()) continue; // something started meanwhile: wait for quiet again
+    if (cores > limit()) {
+      // Something started meanwhile: wait for quiet again, on the same --queue budget as any busy wait.
+      o.queue.waitedMs += after.at - before.at;
+      if (o.queue.waitedMs > o.queue.budgetMs)
+        throw new Refusal(
+          'Background',
+          `the steady baseline never measured under the busy limit (${cores.toFixed(1)} of ${cpus().length} cores) within --queue`,
+        );
+      continue;
+    }
     const load = steadyBetween(before, after);
     setSteady(load);
-    const credited = [...load.values()].reduce((sum, c) => sum + c, 0);
+    const credited = [...load.values()].reduce((sum, c) => sum + c.cores, 0);
     o.experiment.steady_load = { cores: round2(credited), total: round2(cores), limit: baselineLimit() ?? 0 };
     o.log(
       `steady load: ${credited.toFixed(1)} of ${cores.toFixed(1)} cores from emulators and system services; blocks count only load above it (limit ${baselineLimit()})`,

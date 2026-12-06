@@ -31,7 +31,7 @@ test('only steady programs running at the baseline get credit, each up to its ow
     [9, 'node', 20_000],
   ]);
   const base = steadyBetween(a, b);
-  expect([...base.values()]).toEqual([3, 1]); // the emulator and the service; never node
+  expect([...base.values()].map((x) => x.cores)).toEqual([3, 1]); // the emulator and the service; never node
   setSteady(base);
   // A second later the emulator uses 3.6 cores, dasd 0.5, node 2, and a new node 5: 0.6 + 2 + 5 count.
   const c = snap(11_000, [

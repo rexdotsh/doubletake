@@ -124,7 +124,8 @@ function used(a: CpuSnapshot, b: CpuSnapshot): [Seen, number, boolean][] {
   });
 }
 
-const samePid = (before: Seen, now: Seen) => Math.abs(before.start - now.start) <= SAME_START_MS;
+const samePid = (before: Pick<Seen, 'start'>, now: Pick<Seen, 'start'>) =>
+  Math.abs(before.start - now.start) <= SAME_START_MS;
 
 /** One process's CPU between two snapshots taken at `aAt` and `bAt`, ms (see `used`). */
 function usedBy(before: Seen | undefined, now: Seen, aAt: number, bAt: number): number {
@@ -187,21 +188,22 @@ export function addByProgram(a: CpuSnapshot, b: CpuSnapshot, into: Map<string, n
 const STEADY =
   /^(qemu-system-.*|PerfPowerServices|dasd|launchd|kernel_task|WindowServer|mds|mds_stores|mdworker.*|logd|syslogd|distnoted|cfprefsd|trustd|powerd|symptomsd|runningboardd|coreduetd|biomed|spindump|ReportCrash)$/;
 
-/** Each steady process's baseline in cores, by pid and start (a pid reused later is another process). */
-let steady: ReadonlyMap<string, number> | undefined;
-const keyOf = (pid: number, seen: Seen) => `${pid}:${Math.round(seen.start / 1000)}`;
-export const setSteady = (load: ReadonlyMap<string, number> | undefined) => {
+/** Each steady process's baseline in cores, by pid, with its start (a pid reused later is another process). */
+type Steady = ReadonlyMap<number, { start: number; cores: number }>;
+let steady: Steady | undefined;
+export const setSteady = (load: Steady | undefined) => {
   steady = load;
 };
 
 /** The steady processes' load between two snapshots, in cores by pid and start: the baseline to credit. */
-export function steadyBetween(a: CpuSnapshot, b: CpuSnapshot): Map<string, number> {
+export function steadyBetween(a: CpuSnapshot, b: CpuSnapshot): Map<number, { start: number; cores: number }> {
   const ms = Math.max(1, b.at - a.at);
-  const load = new Map<string, number>();
+  const load = new Map<number, { start: number; cores: number }>();
   for (const [pid, seen] of b.procs) {
     const before = a.procs.get(pid);
-    if (!before || Math.abs(before.start - seen.start) > SAME_START_MS || !STEADY.test(seen.name)) continue;
-    load.set(keyOf(pid, seen), Math.max(0, seen.cpu - before.cpu) / ms);
+    // Only foreground steady processes earn credit: a background one's CPU isn't counted, so it mustn't pay for others.
+    if (!before || !samePid(before, seen) || !STEADY.test(seen.name) || seen.background || before.background) continue;
+    load.set(pid, { start: seen.start, cores: Math.max(0, seen.cpu - before.cpu) / ms });
   }
   return load;
 }
@@ -225,8 +227,8 @@ export function loadOf(a: CpuSnapshot, b: CpuSnapshot): Interval {
     if (now.background && (before === undefined || !samePid(before, now) || before.background)) continue;
     counted += cpu;
     programs.set(now.name, (programs.get(now.name) ?? 0) + cpu);
-    const base = steady?.get(keyOf(pid, now));
-    const ok = base === undefined ? 0 : Math.min(cpu, base * ms);
+    const base = steady?.get(pid);
+    const ok = base === undefined || !samePid(base, now) ? 0 : Math.min(cpu, base.cores * ms);
     credit += ok;
     if (cpu > ok) above.set(now.name, (above.get(now.name) ?? 0) + cpu - ok);
   }
