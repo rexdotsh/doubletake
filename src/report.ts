@@ -96,7 +96,7 @@ export function summary(e: Experiment): string {
   for (const c of e.checks) {
     lines.push(`${c.case} (check, one run)`);
     for (const [m, v] of Object.entries(c.values)) lines.push(`    ${m.padEnd(18)} ${value(m, v)}`);
-    for (const [m, why] of Object.entries(c.refused)) lines.push(`    ${m.padEnd(18)} refused: ${why}`);
+    lines.push(...refusalLines(c.refused));
   }
   lines.push(...probeText(e));
   if (e.profiles?.length || e.profile_refusals?.length) lines.push('', ...profileText(e));
@@ -104,6 +104,13 @@ export function summary(e: Experiment): string {
 }
 
 const declared = (s: Series) => s.declared ?? [s.primary.metric];
+
+/** A check's refusals, one line per reason: an app without the SDK refuses a dozen metrics for one. */
+function refusalLines(refused: Record<string, string>): string[] {
+  const byWhy = new Map<string, string[]>();
+  for (const [m, why] of Object.entries(refused)) byWhy.set(why, [...(byWhy.get(why) ?? []), m]);
+  return [...byWhy].map(([why, ms]) => `    ${ms.join(', ').padEnd(18)} refused: ${why}`);
+}
 
 function headline(s: Series): string {
   const c = s.primary;
